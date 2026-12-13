@@ -1,0 +1,22 @@
+[Unit]
+Description=Headroom Elastic Voice Fleet & Slot Orchestrator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=headroom
+Group=headroom
+WorkingDirectory=/opt/headroom
+EnvironmentFile=/etc/headroom/headroom.env
+ExecStart=/opt/headroom/.venv/bin/headroom --config /etc/headroom/config.yaml
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/headroom
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

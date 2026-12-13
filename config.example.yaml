@@ -1,0 +1,88 @@
+server:
+  host: 127.0.0.1
+  port: 8090
+  status_path: /health
+  tick_seconds: 2
+  request_timeout_seconds: 5
+  manage_power: false              # Set true once infrastructure credentials and IAM are verified
+  tls:
+    cert_file: null
+    key_file: null
+  auth:
+    require_auth: true
+    admin_token_env: HEADROOM_ADMIN_TOKEN
+    workload_token_envs:
+      marketing: HEADROOM_MARKETING_TOKEN
+      collections: HEADROOM_COLLECTIONS_TOKEN
+
+store:
+  backend: sqlite                  # "sqlite" | "postgres"
+  sqlite_path: ./data/headroom.db
+  postgres_dsn_env: HEADROOM_DATABASE_URL
+  advisory_lock_name: headroom-orchestrator
+
+schedule:
+  enabled: true                    # Set false for 24/7 warm floor
+  timezone: Asia/Kolkata
+  warm_at: "07:50"
+  open_at: "08:00"
+  close_at: "20:00"                # Supports overnight windows (e.g. close_at < open_at)
+  weekdays: [0, 1, 2, 3, 4, 5, 6]
+  maintenance: []
+
+scaling:
+  min_warm_nodes: 1                # Warm floor during schedule window (0 enables scale-to-zero)
+  off_hours_min_warm_nodes: 0      # Warm floor outside schedule window
+  reserved_inbound_slots: 2        # Ready fleet slots protected from outbound allocation
+  allow_off_hours_wake: true       # Allow off-hours urgent lease requests to boot stopped VMs
+  default_lease_ttl_seconds: 600
+  default_provisional_ttl_seconds: 25
+  max_lease_lifetime_seconds: 3600
+  retry_after_seconds: 15
+  idle_minutes: 20
+  cooldown_minutes: 10
+  boot_timeout_seconds: 150
+
+qualification:
+  discovery_ceiling: 15
+  setup_timeout_seconds: 35
+  duration_seconds: 60
+  required_media_passes: 2
+  p95_reply_ms: 3000
+  max_cpu_fraction: 0.80
+  max_memory_fraction: 0.80
+  auto_qualify: true               # Set false during read-only shadow rollouts
+  writeback_to_config: false       # SQLite/Postgres StateStore is primary; set true to sync YAML
+  runner: ["python3", "-m", "headroom_probe_runner"]
+  report_dir: ./data/qualification-reports
+
+nodes:
+  - id: voice-01
+    host: 10.0.0.11
+    port: 5091
+    scheme: https
+    dispatch_url: https://10.0.0.11:7880
+    ca_file_env: HEADROOM_NODE_CA_FILE
+    token_env: HEADROOM_VOICE_01_TOKEN
+    max_concurrent_calls: 10
+    prewarm_at: 7
+    emergency_at: 9
+    test_endpoint: https://10.0.0.11:5093
+    provider:
+      type: gcp
+      project: my-gcp-project
+      zone: asia-south1-a
+      instance: voice-node-01
+
+  - id: voice-02
+    host: 10.0.0.12
+    port: 5091
+    scheme: https
+    dispatch_url: https://10.0.0.12:7880
+    ca_file_env: HEADROOM_NODE_CA_FILE
+    token_env: HEADROOM_VOICE_02_TOKEN
+    max_concurrent_calls: 10
+    test_endpoint: https://10.0.0.12:5093
+    provider:
+      type: static
+      machine_type: bare-metal-16c
