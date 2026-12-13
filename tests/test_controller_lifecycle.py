@@ -459,3 +459,68 @@ class ControllerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     store.close()
             finally:
                 await node1.close()
+
+    async def test_manual_qualification_survives_off_hours_ticks(self) -> None:
+        with TemporaryDirectory() as tmp:
+            node1 = MockVoiceNodeServer("v1")
+            p1 = await node1.start()
+            try:
+                cfg_path = write_test_config(
+                    Path(tmp) / "config.yaml",
+                    {
+                        "server": {"manage_power": True},
+                        "store": {"backend": "sqlite", "sqlite_path": "offhours.db"},
+                        "schedule": {"open_at": "08:00", "warm_at": "07:50", "close_at": "19:00", "timezone": "Asia/Kolkata"},
+                        "scaling": {"min_warm_nodes": 1, "off_hours_min_warm_nodes": 0, "reserved_inbound_slots": 0},
+                        "qualification": {
+                            "duration_seconds": 1,
+                            "required_media_passes": 1,
+                            "inter_probe_delay_seconds": 0,
+                            "runner": ["echo"],
+                        },
+                        "nodes": [
+                            {
+                                "id": "v1",
+                                "host": "127.0.0.1",
+                                "port": p1,
+                                "scheme": "http",
+                                "max_concurrent_calls": 6,
+                                "provider": {"type": "static"},
+                            }
+                        ],
+                    },
+                )
+                cfg = Config.read(cfg_path)
+                store = create_store(cfg)
+                gate = asyncio.Event()
+
+                async def slow_probe(_node, count, _phase):
+                    await gate.wait()
+                    return make_probe(count, passes=True)
+
+                ctrl = FleetController(
+                    cfg,
+                    store,
+                    power=MockPowerProvider({"v1": MockVmRecord("RUNNING")}),
+                    node_client=NodeClient(),
+                    probe=slow_probe,
+                )
+                try:
+                    t_off = at(3, 0)
+                    await ctrl.restore(t_off)
+                    await ctrl.refresh_node(cfg.nodes[0], t_off, in_service=False)
+                    await ctrl.trigger_manual_qualification("v1", t_off)
+                    await ctrl.tick(t_off + timedelta(seconds=2))
+                    self.assertTrue(store.get_node("v1").qualifying)
+                    gate.set()
+                    await asyncio.sleep(0.05)
+                    await ctrl.tick(t_off + timedelta(seconds=4))
+                    self.assertFalse(store.get_node("v1").qualifying)
+                    self.assertEqual(store.get_node("v1").verified_capacity, 6)
+                finally:
+                    gate.set()
+                    await ctrl.shutdown()
+                    await ctrl.nodes.close()
+                    store.close()
+            finally:
+                await node1.close()

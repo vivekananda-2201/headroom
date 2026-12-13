@@ -36,6 +36,7 @@ class FleetController:
         self.nodes = node_client or NodeClient(timeout_seconds=config.server.request_timeout_seconds)
         self.probe_fn = probe or (lambda node, count, phase: run_probe(self.config.qualification, node, count, phase))
         self._qual_tasks: dict[str, asyncio.Task[tuple[int, str]]] = {}
+        self._manual_qual_nodes: set[str] = set()
         self._wake_event = asyncio.Event()
         self._urgent_lock = threading.Lock()
         self._pending_urgent_wake = False
@@ -80,6 +81,7 @@ class FleetController:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._qual_tasks.clear()
+        self._manual_qual_nodes.clear()
 
     def _launch_qualification(
         self,
@@ -87,6 +89,8 @@ class FleetController:
         worker_limit: int,
         fingerprint: str,
         started_at: datetime,
+        *,
+        manual: bool = False,
     ) -> asyncio.Task[tuple[int, str]]:
         async def _measure() -> tuple[int, str]:
             cooldown_until = started_at + timedelta(minutes=self.config.scaling.cooldown_minutes)
@@ -144,7 +148,12 @@ class FleetController:
                 current_task = self._qual_tasks.get(node.id)
                 if current_task is asyncio.current_task():
                     self._qual_tasks.pop(node.id, None)
+                    self._manual_qual_nodes.discard(node.id)
 
+        if manual:
+            self._manual_qual_nodes.add(node.id)
+        else:
+            self._manual_qual_nodes.discard(node.id)
         task = asyncio.create_task(_measure(), name=f"qualify-{node.id}")
         self._qual_tasks[node.id] = task
         return task
@@ -195,7 +204,7 @@ class FleetController:
             current,
             remote_active_calls=health["active_calls"],
         )
-        self._launch_qualification(node, health["worker_limit"], fingerprint, current)
+        self._launch_qualification(node, health["worker_limit"], fingerprint, current, manual=True)
 
     async def set_admin_drain(self, node_id: str, drain: bool, now: datetime | None = None) -> dict[str, Any]:
         """Set or clear persistent operator admin_draining without touching auto-drain semantics."""
@@ -521,7 +530,7 @@ class FleetController:
             if state is None:
                 continue
 
-            if not in_service and state.qualifying and node.id in self._qual_tasks:
+            if not in_service and state.qualifying and node.id in self._qual_tasks and node.id not in self._manual_qual_nodes:
                 self._qual_tasks[node.id].cancel()
 
             if in_service and idx > 0:
