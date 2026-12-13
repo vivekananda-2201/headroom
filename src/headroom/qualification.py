@@ -25,9 +25,9 @@ class Probe:
     transcoded_both_directions: bool
 
     def passes(self, limits: QualificationConfig | dict[str, Any]) -> bool:
-        p95_limit = limits["p95_reply_ms"] if isinstance(limits, dict) else limits.p95_reply_ms
-        cpu_limit = limits["max_cpu_fraction"] if isinstance(limits, dict) else limits.max_cpu_fraction
-        mem_limit = limits["max_memory_fraction"] if isinstance(limits, dict) else limits.max_memory_fraction
+        p95_limit = _limit_value(limits, "p95_reply_ms")
+        cpu_limit = _limit_value(limits, "max_cpu_fraction")
+        mem_limit = _limit_value(limits, "max_memory_fraction")
         return (
             self.admitted == self.completed == self.requested
             and self.expected_turns > 0
@@ -39,14 +39,31 @@ class Probe:
             and self.transcoded_both_directions
         )
 
+    def passes_admission(self, limits: QualificationConfig | dict[str, Any]) -> bool:
+        """Return True when admission setup succeeded within optional admission resource limits."""
+        if self.admitted != self.requested or self.disconnects != 0:
+            return False
+        adm_cpu = _limit_value(limits, "max_admission_cpu_fraction", None)
+        if adm_cpu is not None and not (0 < self.cpu_fraction <= float(adm_cpu)):
+            return False
+        adm_mem = _limit_value(limits, "max_admission_memory_fraction", None)
+        if adm_mem is not None and not (0 < self.memory_fraction <= float(adm_mem)):
+            return False
+        return True
+
 
 ProbeCallable = Callable[[int, str], Awaitable[Probe]]
 
 
-def _limit_int(limits: QualificationConfig | dict[str, Any], attr: str, default: int) -> int:
+def _limit_value(limits: QualificationConfig | dict[str, Any], attr: str, default: Any = None) -> Any:
     if isinstance(limits, dict):
-        return int(limits.get(attr, default))
-    return int(getattr(limits, attr))
+        return limits.get(attr, default)
+    return getattr(limits, attr, default)
+
+
+def _limit_int(limits: QualificationConfig | dict[str, Any], attr: str, default: int) -> int:
+    value = _limit_value(limits, attr, default)
+    return int(default if value is None else value)
 
 
 async def qualify(
@@ -54,8 +71,20 @@ async def qualify(
     worker_limit: int,
     limits: QualificationConfig | dict[str, Any],
     probe: ProbeCallable,
+    *,
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> int:
     """Measure maximum sustainable concurrency via admission binary search + consecutive media verification."""
+    delay_seconds = max(0.0, float(_limit_value(limits, "inter_probe_delay_seconds", 15.0)))
+    has_probed = False
+
+    async def run_paced_probe(count: int, phase: str) -> Probe:
+        nonlocal has_probed
+        if has_probed and delay_seconds > 0:
+            await sleep(delay_seconds)
+        has_probed = True
+        return await probe(count, phase)
+
     requested = getattr(node, "requested", None)
     if requested:
         if int(requested) > int(worker_limit):
@@ -67,8 +96,8 @@ async def qualify(
         low = 0
         while low < high:
             middle = (low + high + 1) // 2
-            result = await probe(middle, "admission")
-            if result.admitted == middle and result.disconnects == 0:
+            result = await run_paced_probe(middle, "admission")
+            if result.passes_admission(limits):
                 low = middle
             else:
                 high = middle - 1
@@ -78,7 +107,7 @@ async def qualify(
     while candidate > 0:
         passed_all = True
         for _ in range(required_passes):
-            result = await probe(candidate, "media")
+            result = await run_paced_probe(candidate, "media")
             if not result.passes(limits):
                 passed_all = False
                 break
@@ -118,7 +147,10 @@ async def run_probe(limits: QualificationConfig, node: NodeConfig, count: int, p
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    timeout_seconds = limits.setup_timeout_seconds + max(60, limits.duration_seconds * 2)
+    timeout_seconds = limits.setup_timeout_seconds + max(
+        limits.duration_seconds + 90,
+        limits.duration_seconds * 2,
+    )
     try:
         out, err = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
     except (asyncio.TimeoutError, asyncio.CancelledError):

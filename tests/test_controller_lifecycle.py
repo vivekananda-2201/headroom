@@ -35,7 +35,12 @@ class ControllerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         "store": {"backend": "sqlite", "sqlite_path": "ctrl.db"},
                         "schedule": {"open_at": "08:00", "warm_at": "07:50", "close_at": "20:00", "timezone": "Asia/Kolkata"},
                         "scaling": {"min_warm_nodes": 1, "off_hours_min_warm_nodes": 0, "reserved_inbound_slots": 2},
-                        "qualification": {"duration_seconds": 1, "required_media_passes": 1, "runner": ["echo"]},
+                        "qualification": {
+                            "duration_seconds": 1,
+                            "required_media_passes": 1,
+                            "inter_probe_delay_seconds": 0,
+                            "runner": ["echo"],
+                        },
                         "nodes": [
                             {
                                 "id": "v1",
@@ -294,7 +299,12 @@ class ControllerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                             "cooldown_minutes": 10,
                             "idle_minutes": 20,
                         },
-                        "qualification": {"duration_seconds": 1, "required_media_passes": 1, "runner": ["echo"]},
+                        "qualification": {
+                            "duration_seconds": 1,
+                            "required_media_passes": 1,
+                            "inter_probe_delay_seconds": 0,
+                            "runner": ["echo"],
+                        },
                         "nodes": [
                             {
                                 "id": "v1",
@@ -401,6 +411,7 @@ class ControllerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         "qualification": {
                             "duration_seconds": 1,
                             "required_media_passes": 1,
+                            "inter_probe_delay_seconds": 0,
                             "auto_qualify": False,
                             "runner": ["echo"],
                         },

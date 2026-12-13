@@ -51,7 +51,12 @@ class ApiE2ETests(unittest.IsolatedAsyncioTestCase):
                         "store": {"backend": "sqlite", "sqlite_path": "e2e.db"},
                         "schedule": {"enabled": False},
                         "scaling": {"min_warm_nodes": 1, "reserved_inbound_slots": 2, "retry_after_seconds": 12},
-                        "qualification": {"duration_seconds": 1, "required_media_passes": 1, "runner": ["echo"]},
+                        "qualification": {
+                            "duration_seconds": 1,
+                            "required_media_passes": 1,
+                            "inter_probe_delay_seconds": 0,
+                            "runner": ["echo"],
+                        },
                         "nodes": [
                             {
                                 "id": "v1",

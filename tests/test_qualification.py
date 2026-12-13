@@ -31,6 +31,7 @@ class QualificationTests(unittest.IsolatedAsyncioTestCase):
     base_limits = {
         "discovery_ceiling": 15,
         "required_media_passes": 2,
+        "inter_probe_delay_seconds": 0.0,
         "p95_reply_ms": 3000.0,
         "max_cpu_fraction": 0.80,
         "max_memory_fraction": 0.80,
@@ -123,3 +124,109 @@ class QualificationTests(unittest.IsolatedAsyncioTestCase):
             probe = await run_probe(cfg.qualification, cfg.nodes[0], 4, "media")
             self.assertEqual(probe.requested, 4)
             self.assertTrue(probe.passes(cfg.qualification))
+
+    async def test_inter_probe_delay_invoked_between_every_probe_without_trailing_sleep(self) -> None:
+        seen: list[tuple[int, str]] = []
+        sleeps: list[float] = []
+
+        async def fake_probe(count: int, phase: str) -> Probe:
+            seen.append((count, phase))
+            return make_probe(count, passes=(count <= 6))
+
+        async def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        limits = {**self.base_limits, "inter_probe_delay_seconds": 15.0}
+        measured = await qualify(SimpleNamespace(requested=None), 10, limits, fake_probe, sleep=fake_sleep)
+        self.assertEqual(measured, 6)
+        self.assertEqual(len(sleeps), len(seen) - 1)
+        self.assertTrue(all(delay == 15.0 for delay in sleeps))
+
+    async def test_admission_cpu_and_memory_gates_cap_discovery_search(self) -> None:
+        async def cpu_heavy_probe(count: int, phase: str) -> Probe:
+            cpu = 0.75 if count <= 8 else 0.93
+            return Probe(
+                requested=count,
+                admitted=count,
+                completed=count,
+                expected_turns=count * 4,
+                audible_replies=count * 4,
+                disconnects=0,
+                p95_reply_ms=1100.0,
+                cpu_fraction=cpu,
+                memory_fraction=0.40,
+                transcoded_both_directions=True,
+            )
+
+        cpu_limits = {**self.base_limits, "max_admission_cpu_fraction": 0.85}
+        self.assertEqual(await qualify(SimpleNamespace(requested=None), 12, cpu_limits, cpu_heavy_probe), 8)
+
+        async def mem_heavy_probe(count: int, phase: str) -> Probe:
+            mem = 0.70 if count <= 6 else 0.91
+            return Probe(
+                requested=count,
+                admitted=count,
+                completed=count,
+                expected_turns=count * 4,
+                audible_replies=count * 4,
+                disconnects=0,
+                p95_reply_ms=1100.0,
+                cpu_fraction=0.50,
+                memory_fraction=mem,
+                transcoded_both_directions=True,
+            )
+
+        mem_limits = {**self.base_limits, "max_admission_memory_fraction": 0.85}
+        self.assertEqual(await qualify(SimpleNamespace(requested=None), 10, mem_limits, mem_heavy_probe), 6)
+
+    async def test_run_probe_timeout_scales_with_setup_duration_and_teardown_slack(self) -> None:
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = write_test_config(
+                root / "config.yaml",
+                {
+                    "qualification": {
+                        "setup_timeout_seconds": 35,
+                        "duration_seconds": 60,
+                        "required_media_passes": 1,
+                        "runner": [sys.executable, "-c", "pass"],
+                        "report_dir": str(root / "reports"),
+                    },
+                    "nodes": [
+                        {
+                            "id": "v1",
+                            "host": "127.0.0.1",
+                            "port": 5091,
+                            "scheme": "http",
+                            "test_endpoint": "http://127.0.0.1:5093",
+                            "provider": {"type": "static"},
+                        }
+                    ],
+                },
+            )
+            cfg = Config.read(cfg_path)
+            seen_timeouts: list[float] = []
+
+            class DummyProcess:
+                returncode = 0
+
+                async def communicate(self):
+                    return (
+                        b'{"requested": 4, "admitted": 4, "completed": 4, "expected_turns": 8, '
+                        b'"audible_replies": 8, "disconnects": 0, "p95_reply_ms": 950.0, '
+                        b'"cpu_fraction": 0.4, "memory_fraction": 0.25, "transcoded_both_directions": true}',
+                        b"",
+                    )
+
+            async def fake_wait_for(coro, timeout):
+                seen_timeouts.append(timeout)
+                return await coro
+
+            with (
+                patch("headroom.qualification.asyncio.create_subprocess_exec", AsyncMock(return_value=DummyProcess())),
+                patch("headroom.qualification.asyncio.wait_for", fake_wait_for),
+            ):
+                await run_probe(cfg.qualification, cfg.nodes[0], 4, "media")
+            self.assertEqual(seen_timeouts, [185])

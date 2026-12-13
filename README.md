@@ -96,6 +96,8 @@ Any voice worker VM managed by `headroom` exposes three HTTP endpoints under `/i
 
 ## Qualification Probe Contract
 
+Qualification behaviour under `qualification:` supports optional admission resource gating (`max_admission_cpu_fraction`, `max_admission_memory_fraction`, both `(0, 1]` and included in the node fingerprint) and inter-probe teardown pacing (`inter_probe_delay_seconds`, default `15.0`, excluded from the fingerprint so adjusting pause timing does not re-qualify existing nodes).
+
 External probe commands configured under `qualification.runner` receive:
 ```text
 --node <id> --endpoint <test_endpoint> --token-env <env_var> --calls <N> --phase <admission|media> --setup-timeout <sec> --duration <sec> --reports <dir>

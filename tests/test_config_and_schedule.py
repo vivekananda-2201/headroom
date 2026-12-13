@@ -152,3 +152,65 @@ class ConfigTests(unittest.TestCase):
 
             cfg_path.write_text(cfg_path.read_text().replace("max_concurrent_calls: 6", "max_concurrent_calls: 8"))
             self.assertFalse(cfg.save_capacity(node, 4, "stale"))
+
+    def test_qualification_pacing_and_admission_gate_validation_and_fingerprint(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node_cfg = {
+                "id": "n1",
+                "host": "127.0.0.1",
+                "port": 5091,
+                "scheme": "http",
+                "max_concurrent_calls": 10,
+                "provider": {"type": "static"},
+            }
+            health = {"release": "r1", "worker_limit": 10}
+            c1 = Config.read(
+                write_test_config(
+                    root / "c1.yaml",
+                    {
+                        "qualification": {"runner": ["echo"], "inter_probe_delay_seconds": 15},
+                        "nodes": [node_cfg],
+                    },
+                )
+            )
+            c2 = Config.read(
+                write_test_config(
+                    root / "c2.yaml",
+                    {
+                        "qualification": {"runner": ["echo"], "inter_probe_delay_seconds": 30},
+                        "nodes": [node_cfg],
+                    },
+                )
+            )
+            c3 = Config.read(
+                write_test_config(
+                    root / "c3.yaml",
+                    {
+                        "qualification": {
+                            "runner": ["echo"],
+                            "inter_probe_delay_seconds": 0,
+                            "max_admission_cpu_fraction": 0.85,
+                            "max_admission_memory_fraction": 0.85,
+                        },
+                        "nodes": [node_cfg],
+                    },
+                )
+            )
+            self.assertEqual(c1.qualification.inter_probe_delay_seconds, 15.0)
+            self.assertIsNone(c1.qualification.max_admission_cpu_fraction)
+            self.assertEqual(c3.qualification.max_admission_cpu_fraction, 0.85)
+            self.assertEqual(c3.qualification.max_admission_memory_fraction, 0.85)
+            # Pacing delay does NOT alter the node capacity fingerprint; admission bounds DO.
+            self.assertEqual(c1.fingerprint(c1.nodes[0], health, "m1"), c2.fingerprint(c2.nodes[0], health, "m1"))
+            self.assertNotEqual(c1.fingerprint(c1.nodes[0], health, "m1"), c3.fingerprint(c3.nodes[0], health, "m1"))
+
+            for idx, bad_qual in enumerate(
+                [
+                    {"runner": ["echo"], "inter_probe_delay_seconds": -1},
+                    {"runner": ["echo"], "max_admission_cpu_fraction": 0},
+                    {"runner": ["echo"], "max_admission_memory_fraction": 1.1},
+                ]
+            ):
+                with self.assertRaises(ValueError):
+                    Config.read(write_test_config(root / f"bad_{idx}.yaml", {"qualification": bad_qual, "nodes": [node_cfg]}))

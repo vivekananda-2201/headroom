@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -33,9 +34,26 @@ def _require_number(raw: dict[str, Any], key: str, default: float, *, minimum: f
     if type(value) not in (int, float) or type(value) is bool:
         raise ValueError(f"Invalid number for '{key}'")
     num = float(value)
-    if (num <= minimum) if exclusive_min else (num < minimum):
+    if not math.isfinite(num) or ((num <= minimum) if exclusive_min else (num < minimum)):
         raise ValueError(f"Invalid range for '{key}'")
     return num
+
+
+def _require_unit_fraction(
+    raw: dict[str, Any],
+    key: str,
+    default: float | None = None,
+    *,
+    optional: bool = False,
+) -> float | None:
+    """Validate an open-closed fraction in (0.0, 1.0], optionally allowing null/omitted."""
+    if optional and raw.get(key) is None:
+        return None
+    fallback = 0.0 if default is None else default
+    value = _require_number(raw, key, fallback, minimum=0.0, exclusive_min=True)
+    if value > 1.0:
+        raise ValueError(f"qualification.{key} must be <= 1.0")
+    return value
 
 
 def _require_bool(raw: dict[str, Any], key: str, default: bool) -> bool:
@@ -113,9 +131,13 @@ class QualificationConfig:
     writeback_to_config: bool
     runner: tuple[str, ...]
     report_dir: Path
+    inter_probe_delay_seconds: float = 15.0
+    max_admission_cpu_fraction: float | None = None
+    max_admission_memory_fraction: float | None = None
 
     def criteria_dict(self) -> dict[str, Any]:
-        return {
+        """Return qualification pass/fail bounds included in the node fingerprint."""
+        criteria: dict[str, Any] = {
             "discovery_ceiling": self.discovery_ceiling,
             "setup_timeout_seconds": self.setup_timeout_seconds,
             "duration_seconds": self.duration_seconds,
@@ -125,6 +147,11 @@ class QualificationConfig:
             "max_memory_fraction": self.max_memory_fraction,
             "runner": list(self.runner),
         }
+        if self.max_admission_cpu_fraction is not None:
+            criteria["max_admission_cpu_fraction"] = self.max_admission_cpu_fraction
+        if self.max_admission_memory_fraction is not None:
+            criteria["max_admission_memory_fraction"] = self.max_admission_memory_fraction
+        return criteria
 
 
 @dataclass(frozen=True)
@@ -302,10 +329,12 @@ def _parse_qualification(raw: dict[str, Any], base_dir: Path) -> QualificationCo
         and required_media_passes is not None
     )
     p95_reply_ms = _require_number(raw, "p95_reply_ms", 3000.0, minimum=0.0, exclusive_min=True)
-    max_cpu = _require_number(raw, "max_cpu_fraction", 0.80, minimum=0.0, exclusive_min=True)
-    max_mem = _require_number(raw, "max_memory_fraction", 0.80, minimum=0.0, exclusive_min=True)
-    if max_cpu > 1.0 or max_mem > 1.0:
-        raise ValueError("qualification.max_cpu_fraction and max_memory_fraction must be <= 1.0")
+    max_cpu = _require_unit_fraction(raw, "max_cpu_fraction", 0.80)
+    max_mem = _require_unit_fraction(raw, "max_memory_fraction", 0.80)
+    assert max_cpu is not None and max_mem is not None
+    inter_probe_delay = _require_number(raw, "inter_probe_delay_seconds", 15.0, minimum=0.0, exclusive_min=False)
+    max_admission_cpu = _require_unit_fraction(raw, "max_admission_cpu_fraction", optional=True)
+    max_admission_mem = _require_unit_fraction(raw, "max_admission_memory_fraction", optional=True)
     runner_raw = raw.get("runner")
     if not isinstance(runner_raw, list) or not runner_raw or not all(isinstance(s, str) and s for s in runner_raw):
         raise ValueError("qualification.runner must be a non-empty executable argument list")
@@ -323,6 +352,9 @@ def _parse_qualification(raw: dict[str, Any], base_dir: Path) -> QualificationCo
         writeback_to_config=_require_bool(raw, "writeback_to_config", False),
         runner=tuple(runner_raw),
         report_dir=report_dir,
+        inter_probe_delay_seconds=inter_probe_delay,
+        max_admission_cpu_fraction=max_admission_cpu,
+        max_admission_memory_fraction=max_admission_mem,
     )
 
 

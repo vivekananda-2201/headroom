@@ -48,9 +48,12 @@ qualification:
   setup_timeout_seconds: 35
   duration_seconds: 60
   required_media_passes: 2
+  inter_probe_delay_seconds: 15
   p95_reply_ms: 3000
   max_cpu_fraction: 0.80
   max_memory_fraction: 0.80
+  max_admission_cpu_fraction: 0.85
+  max_admission_memory_fraction: 0.85
   auto_qualify: true               # Set false during read-only shadow rollouts
   writeback_to_config: false       # SQLite/Postgres StateStore is primary; set true to sync YAML
   runner: ["python3", "-m", "headroom_probe_runner"]
