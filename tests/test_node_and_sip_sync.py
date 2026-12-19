@@ -73,3 +73,32 @@ async def test_node_ready_superset_and_isolated_trunk_sync(monkeypatch: pytest.M
         lk.sip.update_outbound_trunk.assert_not_called()
         created_trunk = lk.sip.create_inbound_trunk.call_args.args[0].trunk
         assert "770001" in created_trunk.numbers and "+770001" in created_trunk.numbers
+
+
+@pytest.mark.asyncio
+async def test_node_autodiscovers_headroom_outbound_trunk_on_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Obj:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    fake_api = SimpleNamespace(ListSIPOutboundTrunkRequest=lambda **kw: _Obj(**kw))
+    monkeypatch.setitem(sys.modules, "livekit", SimpleNamespace(api=fake_api))
+    monkeypatch.setitem(sys.modules, "livekit.api", fake_api)
+
+    lk = MagicMock()
+    lk.sip.list_outbound_trunk = AsyncMock(
+        return_value=_Obj(
+            items=[
+                _Obj(sip_trunk_id="ST_COL", name="Vobiz outbound"),
+                _Obj(sip_trunk_id="ST_HR_OUT", name="headroom-outbound-sip"),
+            ]
+        )
+    )
+    lk.aclose = AsyncMock()
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, text="ok")))
+    svc = HeadroomNodeService(token="super-secret-node-token-1234", lk_api=lk, http_client=http)
+    svc.sip_public_ip = "203.0.113.99"
+
+    await svc.start()
+    assert svc.outbound_trunk_id == "ST_HR_OUT"
+    await svc.stop()

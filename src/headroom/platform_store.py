@@ -181,6 +181,17 @@ class PlatformStore:
             rows = _fetch_dicts(self.state._driver.execute("SELECT * FROM headroom_apps ORDER BY app_id"))
             return [_public_app_dict(_decode_app(r)) for r in rows if r]  # type: ignore[arg-type]
 
+    def set_app_active(self, app_id: str, active: bool, *, now: datetime | None = None) -> dict[str, Any] | None:
+        now_s = iso_utc(now or utc_now()) or ""
+        with self.state._transaction() as conn:
+            conn.execute(
+                self._q("UPDATE headroom_apps SET active = ?, updated_at = ? WHERE app_id = ?"),
+                (1 if active else 0, now_s, app_id),
+            )
+            row = _fetch_one(conn.execute(self._q("SELECT * FROM headroom_apps WHERE app_id = ?"), (app_id,)))
+        decoded = _decode_app(row)
+        return _public_app_dict(decoded) if decoded is not None else None
+
     def authenticate_app_key(self, api_key: str) -> dict[str, Any] | None:
         prefix = api_key_prefix_of(api_key)
         if not prefix:
@@ -258,6 +269,11 @@ class PlatformStore:
             if row is not None:
                 row["active"] = bool(row["active"])
             return row
+
+    def delete_number(self, e164: str) -> bool:
+        with self.state._transaction() as conn:
+            cur = conn.execute(self._q("DELETE FROM headroom_numbers WHERE e164 = ?"), (e164,))
+            return int(getattr(cur, "rowcount", 0) or 0) > 0
 
     def list_numbers(self, *, app_id: str | None = None, active_only: bool = False) -> list[dict[str, Any]]:
         clauses: list[str] = []

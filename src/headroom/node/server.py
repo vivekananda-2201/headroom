@@ -16,7 +16,7 @@ from aiohttp import web
 import httpx
 
 from headroom import __version__
-from headroom.node.sip_sync import HeadroomSipManager
+from headroom.node.sip_sync import HeadroomSipManager, OUTBOUND_TRUNK_NAME
 
 log = logging.getLogger("headroom.node.server")
 
@@ -99,6 +99,24 @@ class HeadroomNodeService:
             )
         if not self.sip_public_ip:
             self.sip_public_ip = await _fetch_gce_external_ip(self._http)
+        if not self.outbound_trunk_id:
+            await self._discover_outbound_trunk()
+
+    async def _discover_outbound_trunk(self) -> str:
+        if self._lk is None:
+            return ""
+        try:
+            from livekit import api
+
+            existing = await self._lk.sip.list_outbound_trunk(api.ListSIPOutboundTrunkRequest())
+            match = next((t for t in existing.items if t.name == OUTBOUND_TRUNK_NAME), None)
+            if match is not None:
+                self.outbound_trunk_id = str(match.sip_trunk_id)
+                log.info("Auto-discovered %s (%s)", OUTBOUND_TRUNK_NAME, self.outbound_trunk_id)
+                return self.outbound_trunk_id
+        except Exception:
+            log.debug("Outbound trunk auto-discovery skipped")
+        return ""
 
     async def stop(self) -> None:
         if self._http is not None:
@@ -166,6 +184,8 @@ class HeadroomNodeService:
 
         if not call_id or not to_number:
             return web.json_response({"status": "failed", "reason": "missing call_id or to_number"}, status=400)
+        if not self.outbound_trunk_id:
+            await self._discover_outbound_trunk()
         if not self.outbound_trunk_id:
             return web.json_response({"status": "failed", "reason": "outbound_trunk_id not configured"}, status=503)
 

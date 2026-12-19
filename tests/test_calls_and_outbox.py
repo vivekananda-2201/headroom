@@ -11,6 +11,7 @@ from headroom.calls import CallOrchestrator
 from headroom.config import AiConfig, Config, NodeConfig, PlatformConfig, PricingConfig, QualificationConfig, ScalingConfig, ServerConfig, StoreConfig, TlsConfig, AuthConfig, TelephonyConfig
 from headroom.controller import FleetController
 from headroom.pacing import GlobalPacer
+from headroom.platform_api import register_platform_routes
 from headroom.platform_store import PlatformStore
 from headroom.power import ProviderSpec
 from headroom.recordings import RecordingStore
@@ -128,3 +129,84 @@ async def test_inbound_accept_and_reject_xml(tmp_path: Path, monkeypatch: pytest
     assert "<Speak" in xml_no and "Closed now" in xml_no
     assert len(pstore2.due_outbox_events()) == 1
     store2.close()
+
+
+@pytest.mark.asyncio
+async def test_recording_range_transfer_and_admin_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from headroom.security import hash_api_key
+
+    monkeypatch.setenv("A", "adm_tok_test_123456")
+    monkeypatch.setenv("HEADROOM_ALLOW_OFF_HOURS_OUTBOUND", "true")
+    store, pstore, webhooks, orch, _app = _make_orchestrator(tmp_path, monkeypatch, {"status": "dialing"})
+    orch.controller.nodes.transfer_call = AsyncMock(return_value={"ok": True, "transferred_to": "tel:+919999999999"})
+
+    # Insert known API key for marketing app.
+    mkt_key = "hrm_12345678_secretkeyvalue_abcdefghijklmnopqrstuvwxyz"
+    pstore.upsert_app(
+        app_id="marketing", name="Marketing", api_key_prefix="hrm_12345678",
+        api_key_hash=hash_api_key(mkt_key), webhook_secret="whsec_test_123",
+        allowed_webhook_hosts=["http://127.0.0.1:5095"],
+    )
+    other_key = "hrm_87654321_otherkeyvalue_abcdefghijklmnopqrstuvwxyz"
+    pstore.upsert_app(
+        app_id="other", name="Other", api_key_prefix="hrm_87654321",
+        api_key_hash=hash_api_key(other_key), webhook_secret="whsec_other",
+        allowed_webhook_hosts=[],
+    )
+    call_row = pstore.create_outbound_call(
+        app_id="marketing", tenant_id="cmp1", external_call_id="ext_r1",
+        from_number="+918064269997", to_number="+919876543210",
+        node_id="voice-01", lease_id="ls_1", blueprint={"tools": {"transfer_number": "+919999999999"}},
+        variables={}, caller_history="", tool_webhooks=[], on_complete_url="",
+        metadata={}, max_duration_seconds=300, now=datetime.now(timezone.utc),
+    )
+    ogg_payload = b"OggS" + bytes(range(200))
+    ref = await orch.recordings.save("marketing", call_row["call_id"], ogg_payload)
+    pstore.set_call_recording(call_row["call_id"], ref, datetime.now(timezone.utc))
+
+    web_app = web.Application()
+    register_platform_routes(
+        web_app, config=orch.config, pstore=pstore, controller=orch.controller,
+        calls=orch, webhooks=webhooks, recordings=orch.recordings,
+        ai_service=MagicMock(), runtime_state={"running": True, "is_leader": True, "ready_nodes": 1},
+    )
+    async with TestClient(TestServer(web_app)) as client:
+        # 206 Partial Content Range support
+        r206 = await client.get(
+            f"/v1/calls/{call_row['call_id']}/recording",
+            headers={"Authorization": f"Bearer {mkt_key}", "Range": "bytes=0-15"},
+        )
+        assert r206.status == 206
+        assert r206.headers.get("Accept-Ranges") == "bytes"
+        assert r206.headers.get("Content-Range") == f"bytes 0-15/{len(ogg_payload)}"
+        assert await r206.read() == ogg_payload[:16]
+
+        r416 = await client.get(
+            f"/v1/calls/{call_row['call_id']}/recording",
+            headers={"Authorization": f"Bearer {mkt_key}", "Range": "bytes=9999-"},
+        )
+        assert r416.status == 416
+
+        # App-scoped transfer works for owner, 404 for cross-app
+        tr_other = await client.post(
+            f"/v1/calls/{call_row['call_id']}/transfer",
+            headers={"Authorization": f"Bearer {other_key}"},
+            json={"destination": "+919999999999"},
+        )
+        assert tr_other.status == 404
+        tr_ok = await client.post(
+            f"/v1/calls/{call_row['call_id']}/transfer",
+            headers={"Authorization": f"Bearer {mkt_key}"},
+            json={},
+        )
+        assert tr_ok.status == 200
+        assert (await tr_ok.json())["ok"] is True
+
+        # Admin deactivate app + delete number
+        da = await client.delete("/v1/admin/apps/other", headers={"Authorization": "Bearer adm_tok_test_123456"})
+        assert da.status == 200 and (await da.json())["app"]["active"] is False
+        dn = await client.delete("/v1/admin/numbers/%2B918064269997", headers={"Authorization": "Bearer adm_tok_test_123456"})
+        assert dn.status == 200
+    store.close()

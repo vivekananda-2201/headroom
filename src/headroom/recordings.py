@@ -64,9 +64,15 @@ class RecordingStore:
             log.exception("GCS upload failed for %s/%s; using local file", app_id, call_id)
         return str(local_path)
 
-    def read_local(self, app_id: str, call_id: str) -> bytes | None:
+    def local_file_path(self, app_id: str, call_id: str) -> Path | None:
         target = self._local_path(app_id, call_id)
-        if not target.exists():
+        if not target.is_file() or target.stat().st_size == 0:
+            return None
+        return target
+
+    def read_local(self, app_id: str, call_id: str) -> bytes | None:
+        target = self.local_file_path(app_id, call_id)
+        if target is None:
             return None
         return target.read_bytes()
 

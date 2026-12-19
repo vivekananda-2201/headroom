@@ -69,6 +69,44 @@ def extract_claim_hints(job_metadata: str, room_participants: list[Any]) -> tupl
     return call_id, routing_slot
 
 
+MIN_RECORDING_BYTES = 101
+
+
+async def finalize_and_upload_recording(
+    session: Any,
+    *,
+    call_id: str,
+    control: WorkerControlClient,
+) -> str | None:
+    """Flush RecorderIO, verify .ogg exists and is >100 bytes, upload, and unlink temp file."""
+    rec_io = getattr(session, "_recorder_io", None)
+    rec_path_raw = getattr(rec_io, "output_path", None) if rec_io is not None else None
+    if rec_io is not None and hasattr(rec_io, "aclose"):
+        try:
+            await rec_io.aclose()
+        except Exception:
+            log.debug("RecorderIO close skipped for %s", call_id)
+    if not rec_path_raw:
+        return None
+    from pathlib import Path
+
+    rec_path = Path(rec_path_raw)
+    try:
+        if not rec_path.is_file() or rec_path.stat().st_size < MIN_RECORDING_BYTES:
+            log.info("Skipping empty/tiny recording for %s (%s)", call_id, rec_path)
+            rec_path.unlink(missing_ok=True)
+            return None
+        ogg_bytes = read_recording_bytes(rec_path)
+        if not ogg_bytes or len(ogg_bytes) < MIN_RECORDING_BYTES:
+            return None
+        ref = await control.upload_recording(call_id, ogg_bytes)
+        rec_path.unlink(missing_ok=True)
+        return ref
+    except Exception:
+        log.warning("Recording upload failed for %s", call_id)
+        return None
+
+
 def _build_llm(vm: dict[str, Any]) -> Any:
     from livekit.plugins import openai
 
@@ -358,6 +396,13 @@ async def handle_job(ctx: Any) -> None:
         await session.start(
             agent=agent,
             room=ctx.room,
+            record={
+                "audio": True,
+                "traces": False,
+                "logs": False,
+                "transcript": False,
+                "constant_bit_rate": True,
+            },
             room_options=room_io.RoomOptions(
                 audio_input=room_io.AudioInputOptions(
                     auto_gain_control=bool(vm.get("auto_gain_control", False)),
@@ -396,20 +441,13 @@ async def handle_job(ctx: Any) -> None:
             except Exception:
                 log.debug("Backup STT recover skipped for %s", call_id)
 
-        # Immediately delete room before slow upload/complete network calls so PSTN hangs up promptly.
-        rec_path = getattr(getattr(session, "_recorder_io", None), "output_path", None)
+        # Flush RecorderIO before deleting room so Opus EOS trailer is written cleanly.
+        recording_ref = await finalize_and_upload_recording(session, call_id=call_id, control=control)
+
         try:
             await ctx.delete_room()
         except Exception:
             pass
-
-        recording_ref: str | None = None
-        try:
-            ogg_bytes = read_recording_bytes(rec_path)
-            if ogg_bytes:
-                recording_ref = await control.upload_recording(call_id, ogg_bytes)
-        except Exception:
-            log.warning("Recording upload failed for %s", call_id)
 
         duration_s = int(max(0.0, time.monotonic() - call_start_mono))
         try:

@@ -173,10 +173,32 @@ def register_platform_routes(
         ref = str(rec.get("recording_ref") or "")
         if ref.startswith(("http://", "https://")):
             raise web.HTTPFound(location=ref)
-        data = await asyncio.to_thread(recordings.read_local, rec["app_id"], call_id)
-        if data is None:
+        local_path = await asyncio.to_thread(recordings.local_file_path, rec["app_id"], call_id)
+        if local_path is None:
             return web.json_response({"error": "recording_not_found"}, status=404)
-        return web.Response(body=data, content_type="audio/ogg")
+        return web.FileResponse(
+            path=local_path,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Type": "audio/ogg",
+            },
+        )
+
+    async def transfer_call(request: web.Request) -> web.Response:
+        caller_app = await _require_app(request, pstore)
+        call_id = request.match_info["call_id"]
+        body = await _json_body(request, required=False)
+        rec = await asyncio.to_thread(pstore.get_call, call_id)
+        if rec is None or rec["app_id"] != caller_app["app_id"]:
+            return web.json_response({"error": "not_found", "detail": "Call not found"}, status=404)
+        dest = str(body.get("destination") or (rec["blueprint"].get("tools") or {}).get("transfer_number") or "").strip()
+        if not dest:
+            return web.json_response({"ok": False, "error": "No transfer destination configured"}, status=400)
+        node_cfg = config.node(str(rec.get("node_id") or ""))
+        if node_cfg is None:
+            return web.json_response({"ok": False, "error": "Voice node unavailable"}, status=503)
+        res = await controller.nodes.transfer_call(node_cfg, call_id, dest)
+        return web.json_response(res)
 
     async def ai_studio_copilot(request: web.Request) -> web.Response:
         caller_app = await _require_app(request, pstore)
@@ -425,6 +447,22 @@ def register_platform_routes(
         )
         return web.json_response({"number": row}, status=201)
 
+    async def admin_deactivate_app(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        app_id = request.match_info["app_id"].strip().lower()
+        row = await asyncio.to_thread(pstore.set_app_active, app_id, False, now=utc_now())
+        if row is None:
+            return web.json_response({"error": "not_found"}, status=404)
+        return web.json_response({"ok": True, "app": row})
+
+    async def admin_delete_number(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        e164 = normalize_e164(request.match_info["e164"])
+        deleted = await asyncio.to_thread(pstore.delete_number, e164)
+        if not deleted:
+            return web.json_response({"error": "not_found"}, status=404)
+        return web.json_response({"ok": True, "e164": e164})
+
     async def admin_list_slots(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
         return web.json_response({"slots": await asyncio.to_thread(pstore.list_routing_slots)})
@@ -455,6 +493,7 @@ def register_platform_routes(
     app.router.add_post("/v1/calls/outbound", outbound_call)
     app.router.add_get("/v1/calls/{call_id}", get_call)
     app.router.add_get("/v1/calls/{call_id}/recording", get_recording)
+    app.router.add_post("/v1/calls/{call_id}/transfer", transfer_call)
     app.router.add_post("/v1/ai/studio-copilot", ai_studio_copilot)
     app.router.add_post("/v1/ai/analyze-call", ai_analyze_call)
     app.router.add_get("/v1/usage/summary", usage_summary)
@@ -473,7 +512,9 @@ def register_platform_routes(
 
     app.router.add_get("/v1/admin/apps", admin_list_apps)
     app.router.add_post("/v1/admin/apps", admin_create_app)
+    app.router.add_delete("/v1/admin/apps/{app_id}", admin_deactivate_app)
     app.router.add_get("/v1/admin/numbers", admin_list_numbers)
     app.router.add_post("/v1/admin/numbers", admin_upsert_number)
+    app.router.add_delete("/v1/admin/numbers/{e164}", admin_delete_number)
     app.router.add_get("/v1/admin/routing-slots", admin_list_slots)
     app.router.add_post("/v1/admin/trunks/sync", admin_sync_trunks)
