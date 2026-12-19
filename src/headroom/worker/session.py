@@ -348,79 +348,88 @@ async def handle_job(ctx: Any) -> None:
             asyncio.create_task(_check_away())
 
     await control.mark_answered(call_id, room_name=ctx.room.name)
-    await session.start(
-        agent=agent,
-        room=ctx.room,
-        room_input_options=room_io.RoomInputOptions(
-            audio_input_options=room_io.AudioInputOptions(
-                auto_gain_control=bool(vm.get("auto_gain_control", False)),
-            ),
-        ),
-    )
-
-    opening = resolve_opening_text(bp, state.language_name, variables)
-    if opening:
-        await session.say(opening, allow_interruptions=True)
-
-    # Wait until session ends or caller hangs up.
     closed_evt = asyncio.Event()
 
     @session.on("close")
     def _on_close(_ev: Any) -> None:
         closed_evt.set()
 
-    await closed_evt.wait()
-
-    # Best-effort short backup check if caller said nothing on STT despite buffered audio.
-    if not state.caller_turns and recent_audio:
-        try:
-            pcm = b"".join(recent_audio)
-            if len(pcm) > 16000:
-                recovered = await transcribe_backup_wav(
-                    wav_bytes(pcm, sample_rate=16000),
-                    language=state.language_code,
-                    model=str(vm.get("stt_model") or "gpt-transcribe"),
-                )
-                if recovered:
-                    state.caller_turns.append(recovered)
-                    turns_log.append({"speaker": "caller", "label": caller_label, "language": state.language_code, "text": recovered})
-        except Exception:
-            log.debug("Backup STT recover skipped for %s", call_id)
-
-    # Immediately delete room before slow upload/complete network calls so PSTN hangs up promptly.
-    rec_path = getattr(getattr(session, "_recorder_io", None), "output_path", None)
     try:
-        await ctx.delete_room()
-    except Exception:
-        pass
-
-    recording_ref: str | None = None
-    try:
-        ogg_bytes = read_recording_bytes(rec_path)
-        if ogg_bytes:
-            recording_ref = await control.upload_recording(call_id, ogg_bytes)
-    except Exception:
-        log.warning("Recording upload failed for %s", call_id)
-
-    duration_s = int(max(0.0, time.monotonic() - call_start_mono))
-    try:
-        await control.complete_call(
-            call_id,
-            {
-                "status": state.status,
-                "outcome": state.outcome or ("COMPLETED" if state.status == "completed" else state.status.upper()),
-                "failure_reason": state.failure_reason,
-                "duration_seconds": duration_s,
-                "language": state.language_name,
-                "extracted_data": state.extracted_data,
-                "turns": timed(turns_log, call_start_wall),
-                "usage": usage.to_usage_dict(),
-                "latency": usage.to_latency_dict(
-                    interrupted_turns=state.interrupted_turns,
-                    false_interrupts=state.false_interrupts,
+        await session.start(
+            agent=agent,
+            room=ctx.room,
+            room_options=room_io.RoomOptions(
+                audio_input=room_io.AudioInputOptions(
+                    auto_gain_control=bool(vm.get("auto_gain_control", False)),
                 ),
-                "recording_ref": recording_ref,
-            },
+            ),
         )
+
+        opening = resolve_opening_text(bp, state.language_name, variables)
+        if opening:
+            await session.say(opening, allow_interruptions=True)
+
+        # Wait until session ends or caller hangs up.
+        await closed_evt.wait()
+    except Exception as exc:
+        log.exception("Voice session error on %s", call_id)
+        if not state.finished:
+            state.status = "failed"
+            state.outcome = state.outcome or "FAILED"
+            state.failure_reason = str(exc)[:300]
     finally:
-        await control.close()
+        # Best-effort short backup check if caller said nothing on STT despite buffered audio.
+        if not state.caller_turns and recent_audio and state.status != "failed":
+            try:
+                pcm = b"".join(recent_audio)
+                if len(pcm) > 16000:
+                    recovered = await transcribe_backup_wav(
+                        wav_bytes(pcm, sample_rate=16000),
+                        language=state.language_code,
+                        model=str(vm.get("stt_model") or "gpt-transcribe"),
+                    )
+                    if recovered:
+                        state.caller_turns.append(recovered)
+                        turns_log.append(
+                            {"speaker": "caller", "label": caller_label, "language": state.language_code, "text": recovered}
+                        )
+            except Exception:
+                log.debug("Backup STT recover skipped for %s", call_id)
+
+        # Immediately delete room before slow upload/complete network calls so PSTN hangs up promptly.
+        rec_path = getattr(getattr(session, "_recorder_io", None), "output_path", None)
+        try:
+            await ctx.delete_room()
+        except Exception:
+            pass
+
+        recording_ref: str | None = None
+        try:
+            ogg_bytes = read_recording_bytes(rec_path)
+            if ogg_bytes:
+                recording_ref = await control.upload_recording(call_id, ogg_bytes)
+        except Exception:
+            log.warning("Recording upload failed for %s", call_id)
+
+        duration_s = int(max(0.0, time.monotonic() - call_start_mono))
+        try:
+            await control.complete_call(
+                call_id,
+                {
+                    "status": state.status,
+                    "outcome": state.outcome or ("COMPLETED" if state.status == "completed" else state.status.upper()),
+                    "failure_reason": state.failure_reason,
+                    "duration_seconds": duration_s,
+                    "language": state.language_name,
+                    "extracted_data": state.extracted_data,
+                    "turns": timed(turns_log, call_start_wall),
+                    "usage": usage.to_usage_dict(),
+                    "latency": usage.to_latency_dict(
+                        interrupted_turns=state.interrupted_turns,
+                        false_interrupts=state.false_interrupts,
+                    ),
+                    "recording_ref": recording_ref,
+                },
+            )
+        finally:
+            await control.close()

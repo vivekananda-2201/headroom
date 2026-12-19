@@ -32,7 +32,7 @@ fi
 
 # Install/upgrade headroom into existing /opt/headroom/.venv (preserving google-cloud-compute etc.)
 if [[ -x "$OLD_VENV/bin/pip" ]]; then
-  sudo -u headroom "$OLD_VENV/bin/pip" install --upgrade "$RELEASE_DIR[gcp]"
+  "$OLD_VENV/bin/pip" install --upgrade "$RELEASE_DIR[gcp]"
 else
   UV_BIN="$(command -v uv || echo /usr/local/bin/uv)"
   sudo "$UV_BIN" pip install --python "$OLD_VENV/bin/python" --upgrade "$RELEASE_DIR[gcp]"
