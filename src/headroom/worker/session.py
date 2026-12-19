@@ -7,6 +7,7 @@ from collections import deque
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, AsyncIterable
 
@@ -21,6 +22,7 @@ from headroom.worker.evidence import (
     FINAL_GOODBYE_DIRECTIVE,
     clean_stt_text,
     is_off_language_english,
+    is_passive_invitation,
     speakable,
 )
 from headroom.worker.language import build_stt_keywords, build_stt_languages
@@ -29,6 +31,68 @@ from headroom.worker.recording import read_recording_bytes, timed, transcribe_ba
 from headroom.worker.tools import CallRuntimeState, build_call_tools
 
 log = logging.getLogger("headroom.worker.session")
+
+_SHORT_YES_WORDS: frozenset[str] = frozenset(
+    {
+        "yes", "yeah", "yep", "speaking", "ok", "okay", "sure", "haan", "han", "ji",
+        "హా", "ఆఁ", "అవును", "అవునండి", "అవునండీ", "జీ", "సరే", "ఓకే", "నేనే",
+        "हाँ", "हां", "हा", "हाँजी",
+        "ಹೌದು", "ಸರಿ", "ಆಗಲಿ", "ನಾನೇ", "ಹೌದ್ರಿ", "ಹೌದುರೀ", "ಹಾ",
+        "ஆம்", "ஆமா", "சரி",
+        "അതെ", "ശരി",
+    }
+)
+_AFFIRMATIVE_TURN_RE = re.compile(
+    r"(?:అవును|అవునండి|అవునండీ|నేనే|మాట్లాడుతున్నా|చెప్పండి|"
+    r"हाँ|हां|जी|मैं\s+बोल|"
+    r"ಹೌದು|ನಾನೇ|ಹೇಳಿ|"
+    r"ஆம்|ஆமா|சொல்லுங்க|"
+    r"അതെ|പറയൂ|"
+    r"\byes\b|\bspeaking\b|\bthis\s+is\b)",
+    re.I,
+)
+_NEGATIVE_ID_RE = re.compile(
+    r"(?:కాదు|రాంగ్|తప్పు|wrong|not\s+me|नहीं|गलत|ಬಿజీ|బిజీ|busy|"
+    r"ತಪ್ಪು|ಅಲ್ಲ|தவறு|இல்லை|അല്ല|തെറ്റ്)",
+    re.I,
+)
+_REFUSAL_RE = re.compile(
+    r"కుదర|లేదు|లేదండ|కాదు|అవ్వదు|చేయలే[నున]|కట్టలే[నున]|కట్ట[నున]|చెల్లించ[నున]|ఇవ్వ[నున]|ఇయ్య[నున]|చేయన"
+    r"|नहीं|नही|मुश्किल|नहीं दूँ|नहीं दूंग|नहीं भरूँ|नहीं भरूंग|नहीं देंगे"
+    r"|ಆಗಲ್ಲ|ಆಗೋದಿಲ್ಲ|ಮಾಡಲ್ಲ|ಕೊಡಲ್ಲ|ಕಟ್ಟಲ್ಲ|ಕಟ್ಲಾರೆ|ಇಲ್ಲ|ಸಾಧ್ಯವಿಲ್ಲ|ಮಾಡೋಕಾಗಲ್ಲ|ಕೊಡೋಕಾಗಲ್ಲ"
+    r"|முடியாது|வேண்டாம்|பண்ண\s*மாட்டேன்|இல்லை"
+    r"|കഴിയില്ല|വേണ്ട|അല്ല"
+    r"|can'?t|cannot|not possible|won'?t pay|will not pay|\bno\b",
+    re.I,
+)
+
+
+def maybe_auto_verify_short_yes(state: CallRuntimeState, text: str) -> bool:
+    """Auto-verify caller on short affirmative replies when skip_on_short_yes is enabled."""
+    if state.verified or not state.verification_enabled or not state.verification_skip_on_short_yes:
+        return False
+    clean = str(text or "").strip()
+    if not clean:
+        return False
+    if _REFUSAL_RE.search(clean) or _NEGATIVE_ID_RE.search(clean):
+        return False
+    matched = False
+    if is_passive_invitation(clean):
+        matched = True
+    else:
+        words = [w.strip(".,!?।—") for w in clean.lower().split() if w.strip(".,!?।—")]
+        if words and set(words) <= _SHORT_YES_WORDS:
+            matched = True
+        elif len(words) <= 8 and bool(_AFFIRMATIVE_TURN_RE.search(clean)):
+            matched = True
+    if matched:
+        state.verified = True
+        if not state.verification_note:
+            state.verification_note = "short_yes_auto"
+            state.extracted_data.setdefault("verification_note", "short_yes_auto")
+        state.succeeded_tools.add("verify_caller")
+        log.info("Auto-verified caller via short_yes_auto on %s", state.call_id)
+    return matched
 
 
 def normalize_routing_slot(raw: str | None) -> str:
@@ -231,6 +295,7 @@ async def handle_job(ctx: Any) -> None:
         anti_premature_hangup=bool(orch.get("anti_premature_hangup", True)),
         min_pitch_turns=int(orch.get("min_pitch_turns", 1) or 0),
         verification_enabled=bool(ver.get("enabled", False)),
+        verification_skip_on_short_yes=bool(ver.get("skip_on_short_yes", False)),
     )
     usage = UsageCollector(model=str(vm.get("llm_model") or "gpt-6-luna"))
     turns_log: list[dict[str, Any]] = []
@@ -340,6 +405,7 @@ async def handle_job(ctx: Any) -> None:
         now_w = time.time()
         if role == "user":
             state.caller_turns.append(text)
+            maybe_auto_verify_short_yes(state, text)
             turns_log.append(
                 {
                     "speaker": "caller",

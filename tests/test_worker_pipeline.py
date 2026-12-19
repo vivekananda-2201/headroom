@@ -1,6 +1,8 @@
 """Tests for Blueprint v2 worker guards, routing-slot normalization, language locking, and UsageCollector."""
 
+import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,8 +11,13 @@ import pytest
 from headroom.worker.evidence import is_off_language_english, missing_claimed_tool
 from headroom.worker.language import build_stt_languages, can_switch_language
 from headroom.worker.metrics import UsageCollector
-from headroom.worker.session import extract_claim_hints, finalize_and_upload_recording, normalize_routing_slot
-from headroom.worker.tools import CallRuntimeState, evaluate_end_call_guard
+from headroom.worker.session import (
+    extract_claim_hints,
+    finalize_and_upload_recording,
+    maybe_auto_verify_short_yes,
+    normalize_routing_slot,
+)
+from headroom.worker.tools import CallRuntimeState, build_call_tools, evaluate_end_call_guard
 
 
 def test_routing_slot_normalization() -> None:
@@ -112,3 +119,91 @@ async def test_finalize_recording_flushes_checks_size_and_unlinks(tmp_path: Path
     assert ref2 is None
     control2.upload_recording.assert_not_called()
     assert not tiny.exists()
+
+
+def test_skip_on_short_yes_auto_verifies_across_languages_and_rejects_negatives() -> None:
+    for positive in ("yes", "Yes speaking", "అవును", "అవునండి చెప్పండి", "हाँ जी", "ಹೌದು", "ஆம்", "അതെ"):
+        st = CallRuntimeState(
+            call_id="hrc_v", direction="outbound", language_code="te", language_name="Telugu",
+            verification_enabled=True, verification_skip_on_short_yes=True,
+        )
+        assert maybe_auto_verify_short_yes(st, positive) is True, positive
+        assert st.verified is True
+        assert st.verification_note == "short_yes_auto"
+        assert "verify_caller" in st.succeeded_tools
+
+    for negative in ("wrong number", "కాదు", "not me", "no, I am busy", "नहीं गलत नंबर"):
+        st = CallRuntimeState(
+            call_id="hrc_v", direction="outbound", language_code="te", language_name="Telugu",
+            verification_enabled=True, verification_skip_on_short_yes=True,
+        )
+        assert maybe_auto_verify_short_yes(st, negative) is False, negative
+        assert st.verified is False
+
+    # Disabled flag must never auto-verify.
+    disabled = CallRuntimeState(
+        call_id="hrc_v", direction="outbound", language_code="en", language_name="English",
+        verification_enabled=True, verification_skip_on_short_yes=False,
+    )
+    assert maybe_auto_verify_short_yes(disabled, "yes speaking") is False
+    assert disabled.verified is False
+
+
+@pytest.mark.asyncio
+async def test_verify_caller_note_and_capture_field_single_and_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeLLM:
+        @staticmethod
+        def function_tool(fn, raw_schema):
+            return SimpleNamespace(fn=fn, raw_schema=raw_schema)
+
+    fake_agents = SimpleNamespace(llm=_FakeLLM)
+    monkeypatch.setitem(sys.modules, "livekit", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "livekit.agents", fake_agents)
+
+    st = CallRuntimeState(
+        call_id="hrc_t", direction="outbound", language_code="te", language_name="Telugu",
+        verification_enabled=True,
+    )
+    tools = build_call_tools(
+        blueprint={
+            "tools": {
+                "preset_tools": ["verify_caller", "capture_field", "end_call"],
+                "enable_capture_field": True,
+            },
+        },
+        end_call_schema={"type": "object", "properties": {"outcome": {"type": "string"}}},
+        state=st,
+        variables={},
+        control=None,
+        on_switch_language=AsyncMock(),
+        on_mark_finished=AsyncMock(),
+    )
+    by_name = {t.raw_schema["name"]: t for t in tools}
+
+    verify_out = json.loads(await by_name["verify_caller"].fn({"confirmed": True, "note": "confirmed owner"}))
+    assert verify_out == {"ok": True, "verified": True, "note": "confirmed owner"}
+    assert st.verified is True
+    assert st.verification_note == "confirmed owner"
+    assert st.extracted_data["verification_note"] == "confirmed owner"
+
+    # Single {key, value} shape
+    single_out = json.loads(await by_name["capture_field"].fn({"key": "promised_date", "value": "2026-12-22"}))
+    assert single_out == {"ok": True, "captured": {"promised_date": "2026-12-22"}}
+
+    # Batch {updates: [{field_key, field_value}]} Collection shape
+    batch_out = json.loads(
+        await by_name["capture_field"].fn(
+            {
+                "updates": [
+                    {"field_key": "promised_amount", "field_value": "15000"},
+                    {"field_key": "callback_time", "field_value": "4:30 PM"},
+                ]
+            }
+        )
+    )
+    assert batch_out["ok"] is True
+    assert st.extracted_data["promised_amount"] == "15000"
+    assert st.extracted_data["callback_time"] == "4:30 PM"
+
+    empty_out = json.loads(await by_name["capture_field"].fn({}))
+    assert empty_out["ok"] is False

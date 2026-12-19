@@ -27,6 +27,8 @@ class CallRuntimeState:
     anti_premature_hangup: bool = True
     min_pitch_turns: int = 1
     verification_enabled: bool = False
+    verification_skip_on_short_yes: bool = False
+    verification_note: str = ""
     verified: bool = False
     finished: bool = False
     closing: bool = False
@@ -136,10 +138,14 @@ def build_call_tools(
     if "verify_caller" in preset and state.verification_enabled:
         async def _verify_caller(raw_arguments: dict[str, Any]) -> str:
             confirmed = bool(raw_arguments.get("confirmed", False))
+            note = str(raw_arguments.get("note") or "").strip()
+            if note and not state.verification_note:
+                state.verification_note = note
+                state.extracted_data.setdefault("verification_note", note)
             if confirmed:
                 state.verified = True
                 state.succeeded_tools.add("verify_caller")
-            return json.dumps({"ok": confirmed, "verified": state.verified})
+            return json.dumps({"ok": confirmed, "verified": state.verified, "note": state.verification_note})
 
         built.append(
             llm.function_tool(
@@ -149,7 +155,10 @@ def build_call_tools(
                     "description": "Mark caller identity verification confirmed or declined.",
                     "parameters": {
                         "type": "object",
-                        "properties": {"confirmed": {"type": "boolean"}},
+                        "properties": {
+                            "confirmed": {"type": "boolean"},
+                            "note": {"type": "string", "description": "Optional brief verification note."},
+                        },
                         "required": ["confirmed"],
                     },
                 },
@@ -158,27 +167,50 @@ def build_call_tools(
 
     if "capture_field" in preset and tools_cfg.get("enable_capture_field", True):
         async def _capture_field(raw_arguments: dict[str, Any]) -> str:
-            key = str(raw_arguments.get("key") or "").strip()
-            val = raw_arguments.get("value")
-            if not key:
-                return json.dumps({"ok": False, "error": "key is required"})
-            state.extracted_data[key] = val
+            captured: dict[str, Any] = {}
+            updates = raw_arguments.get("updates")
+            if isinstance(updates, list):
+                for entry in updates:
+                    if not isinstance(entry, dict):
+                        continue
+                    k = str(entry.get("field_key") or entry.get("key") or "").strip()
+                    v = entry.get("field_value") if "field_value" in entry else entry.get("value")
+                    if k:
+                        state.extracted_data[k] = v
+                        captured[k] = v
+            key = str(raw_arguments.get("key") or raw_arguments.get("field_key") or "").strip()
+            if key:
+                val = raw_arguments.get("value") if "value" in raw_arguments else raw_arguments.get("field_value")
+                state.extracted_data[key] = val
+                captured[key] = val
+            if not captured:
+                return json.dumps({"ok": False, "error": "Provide key/value or updates[] with field_key/field_value"})
             state.succeeded_tools.add("capture_field")
-            return json.dumps({"ok": True, "captured": {key: val}})
+            return json.dumps({"ok": True, "captured": captured})
 
         built.append(
             llm.function_tool(
                 _capture_field,
                 raw_schema={
                     "name": "capture_field",
-                    "description": "Capture a structured fact confirmed by the caller.",
+                    "description": "Capture one or more structured facts confirmed by the caller.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "key": {"type": "string"},
                             "value": {"type": "string"},
+                            "updates": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "field_key": {"type": "string"},
+                                        "field_value": {"type": "string"},
+                                    },
+                                    "required": ["field_key", "field_value"],
+                                },
+                            },
                         },
-                        "required": ["key", "value"],
                     },
                 },
             )
