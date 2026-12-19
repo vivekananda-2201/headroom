@@ -1,0 +1,22 @@
+[Unit]
+Description=Headroom Unified Voice Node Daemon (:5097 VPC TLS)
+After=network-online.target livekit-server.service livekit-sip.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=headroom
+Group=headroom
+WorkingDirectory=/opt/headroom-voice/current
+EnvironmentFile=/etc/headroom/voice.env
+ExecStart=/opt/headroom-voice/current/.venv/bin/headroom node --host 0.0.0.0 --port 5097
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/headroom
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

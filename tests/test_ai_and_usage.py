@@ -1,0 +1,94 @@
+"""Tests for async AI service (studio-copilot & analyze-call) and IST usage summary rollups."""
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from headroom.ai import AiService
+from headroom.config import AiConfig, PricingConfig
+from headroom.platform_store import PlatformStore
+from headroom.security import generate_app_credentials
+from headroom.store import _SQLiteDriver, StateStore
+from headroom.usage import summarize_usage_rows
+
+
+@pytest.mark.asyncio
+async def test_studio_copilot_and_analyze_call_log_usage(tmp_path: Path) -> None:
+    store = StateStore(_SQLiteDriver(str(tmp_path / "ai.db")))
+    store.ensure_schema()
+    pstore = PlatformStore(store)
+    _, pfx, hsh, sec = generate_app_credentials("marketing")
+    pstore.upsert_app(
+        app_id="marketing", name="Marketing", api_key_prefix=pfx, api_key_hash=hsh,
+        webhook_secret=sec, allowed_webhook_hosts=[],
+    )
+
+    step = {"n": 0}
+
+    def _mock_openai(req: httpx.Request) -> httpx.Response:
+        step["n"] += 1
+        if step["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "id": "tc1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "update_agent_identity",
+                                            "arguments": json.dumps({"agent_name": "Mia", "spoken_company_name": "TestCo"}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 500, "prompt_tokens_details": {"cached_tokens": 200}, "completion_tokens": 40},
+                },
+            )
+        if step["n"] == 2:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"role": "assistant", "content": "Updated agent identity to Mia."}}],
+                    "usage": {"prompt_tokens": 600, "prompt_tokens_details": {"cached_tokens": 300}, "completion_tokens": 30},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps({"outcome": "QUALIFIED", "intent": "buy", "summary": "Wants 10 units", "extracted_data": {"qty": 10}}),
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 300, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens": 50},
+            },
+        )
+
+    ai = AiService(AiConfig(), PricingConfig(), pstore, client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_openai)))
+    cop = await ai.studio_copilot(app_id="marketing", tenant_id="t1", body={"blueprint": {}, "messages": [{"role": "user", "content": "Name agent Mia"}]})
+    assert cop["blueprint"]["identity"]["agent_name"] == "Mia"
+    assert cop["usage"]["input_tokens"] == 1100
+    assert cop["validation_errors"] == []
+
+    ana = await ai.analyze_call(app_id="marketing", tenant_id="t1", body={"transcript": [{"speaker": "caller", "text": "Send 10 units"}], "output_schema": {"qty": "int"}})
+    assert ana["extracted_data"] == {"qty": 10}
+    assert ana["outcome"] == "QUALIFIED"
+
+    summary = summarize_usage_rows(pstore.usage_summary(app_id="marketing", tenant_id="t1"))
+    assert summary["totals"]["llm_input_tokens"] == 1400
+    assert summary["totals"]["llm_cached_tokens"] == 500
+    assert summary["totals"]["llm_output_tokens"] == 120
+    assert summary["totals"]["estimated_cost_inr"] > 0
+    store.close()

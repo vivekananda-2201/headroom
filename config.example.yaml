@@ -4,7 +4,7 @@ server:
   status_path: /health
   tick_seconds: 2
   request_timeout_seconds: 5
-  manage_power: false              # Set true once infrastructure credentials and IAM are verified
+  manage_power: false
   tls:
     cert_file: null
     key_file: null
@@ -16,25 +16,65 @@ server:
       collections: HEADROOM_COLLECTIONS_TOKEN
 
 store:
-  backend: sqlite                  # "sqlite" | "postgres"
+  backend: sqlite
   sqlite_path: ./data/headroom.db
   postgres_dsn_env: HEADROOM_DATABASE_URL
   advisory_lock_name: headroom-orchestrator
 
+platform:
+  enabled: true
+  public_base_url: https://headroom.example.com
+  recordings_dir: ./data/recordings
+  gcs_bucket_env: GCS_RECORDINGS_BUCKET
+  worker_token_env: HEADROOM_WORKER_TOKEN
+  recording_url_ttl_seconds: 3600
+  webhook_timeout_seconds: 8
+  inbound_context_timeout_seconds: 3
+  routing_slot_start: 770001
+  routing_slot_count: 30
+  routing_slot_ttl_seconds: 30
+  default_max_call_seconds: 600
+  trai_window_start: "08:00"
+  trai_window_end: "19:00"
+  outbox_batch_size: 20
+
+telephony:
+  vobiz_max_cps: 1.0
+  vobiz_max_concurrent_calls: 3
+  vobiz_webhook_token_env: VOBIZ_WEBHOOK_TOKEN
+  vobiz_default_sip_port: 5060
+  trai_override_env: HEADROOM_ALLOW_OFF_HOURS_OUTBOUND
+
+ai:
+  openai_api_key_env: OPENAI_API_KEY
+  openai_base_url: https://api.openai.com/v1
+  default_studio_model: gpt-6-luna
+  default_analyzer_model: gpt-6-luna
+  request_timeout_seconds: 45
+
+pricing:
+  usd_to_inr: 85.0
+  llm_input_per_1m_usd: 0.40
+  llm_cached_per_1m_usd: 0.10
+  llm_output_per_1m_usd: 1.60
+  stt_per_min_usd: 0.006
+  tts_per_10k_chars_usd: 0.195
+  vobiz_sip_per_min_inr: 0.38
+
 schedule:
-  enabled: true                    # Set false for 24/7 warm floor
+  enabled: true
   timezone: Asia/Kolkata
   warm_at: "07:50"
   open_at: "08:00"
-  close_at: "20:00"                # Supports overnight windows (e.g. close_at < open_at)
+  close_at: "19:00"
   weekdays: [0, 1, 2, 3, 4, 5, 6]
   maintenance: []
 
 scaling:
-  min_warm_nodes: 1                # Warm floor during schedule window (0 enables scale-to-zero)
-  off_hours_min_warm_nodes: 0      # Warm floor outside schedule window
-  reserved_inbound_slots: 2        # Ready fleet slots protected from outbound allocation
-  allow_off_hours_wake: true       # Allow off-hours urgent lease requests to boot stopped VMs
+  min_warm_nodes: 1
+  off_hours_min_warm_nodes: 1
+  reserved_inbound_slots: 0
+  allow_off_hours_wake: true
   default_lease_ttl_seconds: 600
   default_provisional_ttl_seconds: 25
   max_lease_lifetime_seconds: 3600
@@ -54,8 +94,8 @@ qualification:
   max_memory_fraction: 0.80
   max_admission_cpu_fraction: 0.85
   max_admission_memory_fraction: 0.85
-  auto_qualify: true               # Set false during read-only shadow rollouts
-  writeback_to_config: false       # SQLite/Postgres StateStore is primary; set true to sync YAML
+  auto_qualify: true
+  writeback_to_config: false
   runner: ["python3", "-m", "headroom_probe_runner"]
   report_dir: ./data/qualification-reports
 
@@ -64,28 +104,16 @@ nodes:
     host: 10.0.0.11
     port: 5091
     scheme: https
-    dispatch_url: https://10.0.0.11:7880
+    unified_node_port: 5097
+    unified_node_scheme: https
+    unified_node_token_env: HEADROOM_NODE_TOKEN
+    unified_node_ca_file_env: HEADROOM_NODE_CA_FILE
+    sip_public_ip: null
     ca_file_env: HEADROOM_NODE_CA_FILE
     token_env: HEADROOM_VOICE_01_TOKEN
-    max_concurrent_calls: 10
-    prewarm_at: 7
-    emergency_at: 9
     test_endpoint: https://10.0.0.11:5093
     provider:
       type: gcp
       project: my-gcp-project
       zone: asia-south1-a
       instance: voice-node-01
-
-  - id: voice-02
-    host: 10.0.0.12
-    port: 5091
-    scheme: https
-    dispatch_url: https://10.0.0.12:7880
-    ca_file_env: HEADROOM_NODE_CA_FILE
-    token_env: HEADROOM_VOICE_02_TOKEN
-    max_concurrent_calls: 10
-    test_endpoint: https://10.0.0.12:5093
-    provider:
-      type: static
-      machine_type: bare-metal-16c

@@ -1,132 +1,39 @@
-# headroom
+# Headroom Unified Voice & AI Platform
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+Private, proprietary single-service **Voice Fleet, Telephony Dispatch, Blueprint v2 Runtime, and AI Control Platform** (`v0.2.0`).
 
-**headroom** is a standalone, agent-agnostic **elastic voice fleet & slot orchestrator** built for real-time voice workloads sharing finite telephony and worker compute VMs.
+Product applications keep their own frontend, backend, database, billing, and Agent Studio IDE while calling Headroom as a single black-box REST API with zero OpenAI, SmallestAI, Vobiz, LiveKit, or Voice VM credentials.
 
-It separates infrastructure elasticity and concurrency arbitration from voice runtimes, LLM/STT/TTS pipelines, prompts, and billing:
-- **Unified Mixed-Traffic Slot Leasing:** A single Voice VM's empirically verified capacity serves both `inbound` and `outbound` calls concurrently via atomic HTTP leases.
-- **Reserved Inbound Headroom:** Outbound requests cannot consume configured fleet-wide `reserved_inbound_slots` (returning `429 Retry-After` and booting overflow VMs), while inbound requests may use reserved slots and immediately trigger urgent wake-ups.
-- **Provisional Leases:** Short-TTL `provisional` inbound leases hold capacity *before* forwarding SIP/room routing to a VM, then promote to full TTL on `/activate` or auto-expire cleanly if abandoned.
-- **Empirical Node Qualification:** Binary-searches worker admission capacity and verifies sustained audio/media turns with consecutive passes before pinning hardware/release SHA-256 fingerprints.
-- **Pluggable Power Providers:** Supports on-demand `gcp` Compute Engine VMs, always-on `static` hosts, or custom `PowerProvider` backends.
-- **Standalone Persistence & Uptime Schedule:** Ships zero-dependency SQLite (`WAL` + advisory `flock`) by default with optional PostgreSQL (`pg_try_advisory_lock`) and an independent warm/sleep infrastructure schedule.
+## Architecture (Single Repo, Single Primary Service `--workers 1`)
 
----
+- **Core Fleet & Slot Engine (`src/headroom/{config,controller,leases,qualification,schedule,store,power}.py`):** Preserves elastic VM power (`manage_power`), 20-minute drain-before-stop cooldown, empirical capacity qualification, and atomic `/v1/leases`, `/v1/nodes`, `/v1/status` APIs.
+- **Unified Voice & AI API (`src/headroom/{migrations,security,blueprint,pacing,platform_store,calls,telephony_vobiz,webhooks,ai,recordings,usage,sandbox,platform_api}.py`):**
+  - SQLite WAL (`busy_timeout=5000`) single-database tables (`headroom_apps`, `headroom_numbers`, `headroom_calls`, `headroom_routing_slots`, `headroom_usage_ledger`, `headroom_webhook_outbox`).
+  - Global Vobiz CPS & concurrency pacing across unified calls + legacy leases (`effective_inflight = live_leases + queued_unleased_calls`).
+  - Deterministic **30-slot numeric inbound routing pool (`770001`–`770030`)**, eliminating reliance on stripped carrier SIP headers.
+  - Strictly non-blocking async I/O (`httpx.AsyncClient` everywhere).
+- **Neutral Voice Node Daemon (`src/headroom/node/`):** Exposes `/internal/v1/{ready,drain,jobs,jobs/{attempt},calls/{id}/transfer,trunks/sync}` on `:5097` (VPC TLS). Manages only `headroom-*` LiveKit trunks and dispatch rules.
+- **Blueprint v2 Voice Worker (`src/headroom/worker/`):** Generic LiveKit worker (`agent_name="headroom-voice"`, `:8085`) honoring `tts_voice`, `supported_languages`, `greeting.by_language`, `labels`, `auto_gain_control=False`, `user_away_timeout`, `end_call` claim guards, hardened `python_sandbox`, and exact `LLMMetrics` / `STTMetrics` / `TTSMetrics` / `EOUMetrics` collection.
 
-## Quick Start
+## CLI
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install -e ".[dev]"
+headroom --config config.yaml --validate
+headroom --config config.yaml --init-db
+headroom --config config.yaml                  # Primary control plane (--workers 1)
+headroom node --port 5097                      # Voice VM neutral bridge
+headroom worker                                # Voice VM LiveKit worker
+headroom app-admin --config config.yaml list-apps
+```
 
-# Validate configuration
-.venv/bin/headroom --config config.example.yaml --validate
+## Security Boundaries
 
-# Run test suite
+- Public Nginx (`deploy/nginx/headroom.conf`) exposes **only** `/v1/health`, `/v1/calls/*`, `/v1/ai/*`, `/v1/usage/*`, and `/v1/telephony/vobiz/*`, returning `403` on `/internal/v1/*`, `/v1/leases*`, `/v1/nodes*`, `/v1/status*`, and `/v1/admin/*`.
+- VPC-only TLS Nginx listener (`:8091`, RFC1918 VPC CIDR) proxies **only** `/internal/v1/worker/*` to `127.0.0.1:8090`.
+- All product webhook targets are checked against per-app `allowed_webhook_hosts`; metadata IPs (`169.254.169.254`, `metadata.google.internal`) are always blocked.
+
+## Testing
+
+```bash
 .venv/bin/pytest -v
 ```
-
-Optional extras:
-- Google Compute Engine power provider: `pip install -e ".[gcp]"`
-- PostgreSQL state store backend: `pip install -e ".[postgres]"`
-
----
-
-## Lease Lifecycle & HTTP Control API
-
-Protect all `/v1/*` endpoints with scoped Bearer tokens configured via `server.auth`. Workload tokens can only acquire, activate, heartbeat, list, and delete leases matching their own `workload` (`403` on cross-workload access or admin endpoints). Admin tokens have fleet-wide visibility and node operations access.
-
-```text
-POST /v1/leases (provisional=true) ──► [provisional] ──(POST /activate)──► [active] ──(DELETE)──► [released]
-                                            │                                  │
-                                     (TTL elapsed)                   (heartbeat extend OR
-                                            ▼                        boot_id change / job gone)
-                                        [expired] ◄────────────────────────────┘
-```
-
-### Core Endpoints
-
-| Method & Path | Access | Purpose |
-| :--- | :--- | :--- |
-| `POST /v1/leases` | Workload / Admin | Claim `{direction, workload, external_id, ttl_seconds?, provisional?, provisional_ttl_seconds?, preferred_node_id?}`. Returns `201` (`200` idempotent replay) `{lease_id, node_id, node_url, state, expires_at}` or `429` `{error: "no_capacity", retry_after_seconds, waking_node_id}`. |
-| `POST /v1/leases/{lease_id}/activate` | Workload / Admin | Promote a `provisional` lease to `active` with `{ttl_seconds?}`. Returns `409` if already expired/released. |
-| `POST /v1/leases/{lease_id}/heartbeat` | Workload / Admin | Extend `expires_at` on an `active` lease (`{ttl_seconds?}`). |
-| `DELETE /v1/leases/{lease_id}` | Workload / Admin | Release slot immediately (idempotent on `released`/`expired`). |
-| `GET /v1/leases` | Workload / Admin | List leases filtered by `?node_id=`, `?direction=`, `?workload=`, `?state=live\|all`. |
-| `GET /v1/nodes` | Workload (read-only safe projection) / Admin (full telemetry) | Inspect node readiness, `boot_id`, `verified_capacity`, and `free_slots`. Workload tokens never see inbound/outbound counts or internal infra fields. |
-| `POST /v1/nodes/{node_id}/drain` | Admin | Explicitly toggle persistent `admin_draining` (`{"drain": true\|false}`). Auto-refresh never overrides operator drains. |
-| `POST /v1/nodes/{node_id}/qualify` | Admin | Atomically lock an idle node and launch empirical qualification (`409` if live leases exist or already qualifying). |
-| `GET /v1/status` | Admin | Aggregate fleet capacity, ready nodes, inbound/outbound counts, and available inbound headroom. |
-| `GET /health` | Public | Leader and readiness probe (`200` when active leader, `503` while starting). |
-
----
-
-## Minimal Voice Node Contract
-
-Any voice worker VM managed by `headroom` exposes three HTTP endpoints under `/internal/v1/`:
-
-1. **`GET /internal/v1/ready`**
-   ```json
-   {
-     "usable": true,
-     "ready": true,
-     "draining": false,
-     "boot_id": "boot-uuid-123",
-     "release": "2026.12.14",
-     "worker_limit": 12,
-     "active_calls": 3
-   }
-   ```
-2. **`POST /internal/v1/drain`** (request `{"drain": true|false}`)
-   ```json
-   {
-     "draining": true,
-     "active_calls": 0
-   }
-   ```
-3. **`GET /internal/v1/jobs/{external_id}`** (used only for reconciling expired `active` leases)
-   ```json
-   {
-     "active": false
-   }
-   ```
-
----
-
-## Qualification Probe Contract
-
-Qualification behaviour under `qualification:` supports optional admission resource gating (`max_admission_cpu_fraction`, `max_admission_memory_fraction`, both `(0, 1]` and included in the node fingerprint) and inter-probe teardown pacing (`inter_probe_delay_seconds`, default `15.0`, excluded from the fingerprint so adjusting pause timing does not re-qualify existing nodes).
-
-External probe commands configured under `qualification.runner` receive:
-```text
---node <id> --endpoint <test_endpoint> --token-env <env_var> --calls <N> --phase <admission|media> --setup-timeout <sec> --duration <sec> --reports <dir>
-```
-And emit one JSON object to stdout matching:
-```json
-{
-  "requested": 10,
-  "admitted": 10,
-  "completed": 10,
-  "expected_turns": 40,
-  "audible_replies": 40,
-  "disconnects": 0,
-  "p95_reply_ms": 1450.0,
-  "cpu_fraction": 0.58,
-  "memory_fraction": 0.41,
-  "transcoded_both_directions": true
-}
-```
-
----
-
-## Systemd Deployment
-
-1. Copy [`config.example.yaml`](config.example.yaml) to `/etc/headroom/config.yaml`.
-2. Copy [`deploy/headroom.env.example`](deploy/headroom.env.example) to `/etc/headroom/headroom.env` (`chmod 600`) and populate strong random tokens.
-3. Run `.venv/bin/headroom --config /etc/headroom/config.yaml --init-db`.
-4. Install [`deploy/headroom.service`](deploy/headroom.service) under `/etc/systemd/system/headroom.service` and start with `systemctl enable --now headroom`.
-
-## License
-
-Apache License 2.0 — see [LICENSE](LICENSE).

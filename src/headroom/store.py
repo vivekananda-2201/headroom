@@ -11,6 +11,7 @@ import threading
 from typing import Any, Iterator
 import uuid
 
+from .migrations import apply_platform_migrations
 from .config import Config, NodeConfig
 from .leases import (
     AcquireOutcome,
@@ -317,10 +318,21 @@ class StateStore:
                 self._driver.rollback()
                 raise
 
-    def ensure_schema(self) -> None:
+    def ensure_schema(
+        self,
+        *,
+        slot_start: int = 770001,
+        slot_count: int = 30,
+    ) -> None:
         with self._transaction() as conn:
             for stmt in _SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+            apply_platform_migrations(
+                conn,
+                placeholder=self._driver.placeholder,
+                slot_start=slot_start,
+                slot_count=slot_count,
+            )
 
     def try_acquire_leader(self) -> bool:
         with self._mutex:

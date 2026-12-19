@@ -9,6 +9,8 @@ from typing import Any
 
 from aiohttp import web
 
+from .ai import AiService
+from .calls import CallOrchestrator
 from .config import Config
 from .controller import FleetController
 from .leases import (
@@ -18,7 +20,11 @@ from .leases import (
     NoCapacityError,
     utc_now,
 )
+from .platform_api import register_platform_routes
+from .platform_store import PlatformStore
+from .recordings import RecordingStore
 from .store import StateStore
+from .webhooks import WebhookDispatcher
 
 
 @dataclass(frozen=True)
@@ -115,6 +121,8 @@ def create_app(
     store: StateStore,
     controller: FleetController,
     runtime_state: dict[str, Any],
+    *,
+    platform_services: dict[str, Any] | None = None,
 ) -> web.Application:
     """Construct the aiohttp web.Application wired to StateStore and FleetController."""
 
@@ -368,4 +376,16 @@ def create_app(
     app.router.add_get("/v1/nodes", list_nodes)
     app.router.add_post("/v1/nodes/{node_id}/drain", drain_node)
     app.router.add_post("/v1/nodes/{node_id}/qualify", qualify_node)
+    if platform_services is not None:
+        register_platform_routes(
+            app,
+            config=config,
+            pstore=platform_services["pstore"],
+            controller=controller,
+            calls=platform_services["calls"],
+            webhooks=platform_services["webhooks"],
+            recordings=platform_services["recordings"],
+            ai_service=platform_services["ai_service"],
+            runtime_state=runtime_state,
+        )
     return app

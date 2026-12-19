@@ -155,6 +155,54 @@ class QualificationConfig:
 
 
 @dataclass(frozen=True)
+class PlatformConfig:
+    enabled: bool = True
+    public_base_url: str = ""
+    recordings_dir: Path = Path("./data/recordings")
+    gcs_bucket_env: str = "GCS_RECORDINGS_BUCKET"
+    worker_token_env: str = "HEADROOM_WORKER_TOKEN"
+    recording_url_ttl_seconds: int = 3600
+    webhook_timeout_seconds: float = 8.0
+    inbound_context_timeout_seconds: float = 3.0
+    routing_slot_start: int = 770001
+    routing_slot_count: int = 30
+    routing_slot_ttl_seconds: int = 30
+    default_max_call_seconds: int = 600
+    trai_window_start: str = "08:00"
+    trai_window_end: str = "19:00"
+    outbox_batch_size: int = 20
+
+
+@dataclass(frozen=True)
+class TelephonyConfig:
+    vobiz_max_cps: float = 1.0
+    vobiz_max_concurrent_calls: int = 3
+    vobiz_webhook_token_env: str = "VOBIZ_WEBHOOK_TOKEN"
+    vobiz_default_sip_port: int = 5060
+    trai_override_env: str = "HEADROOM_ALLOW_OFF_HOURS_OUTBOUND"
+
+
+@dataclass(frozen=True)
+class AiConfig:
+    openai_api_key_env: str = "OPENAI_API_KEY"
+    openai_base_url: str = "https://api.openai.com/v1"
+    default_studio_model: str = "gpt-6-luna"
+    default_analyzer_model: str = "gpt-6-luna"
+    request_timeout_seconds: float = 45.0
+
+
+@dataclass(frozen=True)
+class PricingConfig:
+    usd_to_inr: float = 85.0
+    llm_input_per_1m_usd: float = 0.40
+    llm_cached_per_1m_usd: float = 0.10
+    llm_output_per_1m_usd: float = 1.60
+    stt_per_min_usd: float = 0.006
+    tts_per_10k_chars_usd: float = 0.195
+    vobiz_sip_per_min_inr: float = 0.38
+
+
+@dataclass(frozen=True)
 class NodeConfig:
     id: str
     host: str
@@ -170,16 +218,37 @@ class NodeConfig:
     emergency_at: int | None
     test_endpoint: str | None
     provider: ProviderSpec
+    unified_node_port: int | None = None
+    unified_node_scheme: str | None = None
+    unified_node_token_env: str | None = None
+    unified_node_ca_file_env: str | None = None
+    sip_public_ip: str | None = None
 
     @property
     def url(self) -> str:
         return f"{self.scheme}://{self.host}:{self.port}"
 
     @property
+    def unified_url(self) -> str:
+        scheme = self.unified_node_scheme or self.scheme
+        port = self.unified_node_port if self.unified_node_port is not None else self.port
+        return f"{scheme}://{self.host}:{port}"
+
+    @property
+    def unified_token_env(self) -> str | None:
+        return self.unified_node_token_env or self.token_env
+
+    @property
+    def unified_ca_file_env(self) -> str | None:
+        return self.unified_node_ca_file_env or self.ca_file_env
+
+    @property
     def lease_url(self) -> str:
         return self.dispatch_url or self.url
 
     def identity(self) -> list[Any]:
+        # Intentionally excludes unified_node_* and sip_public_ip so adding unified
+        # dispatch settings never invalidates already-qualified node fingerprints.
         return [
             self.id,
             list(self.provider.identity),
@@ -404,6 +473,17 @@ def _parse_nodes(raw_nodes: Any) -> tuple[NodeConfig, ...]:
         if ca_file_env is not None:
             ca_file_env = str(ca_file_env).strip() or None
 
+        unified_port = _require_int(row, "unified_node_port", None, minimum=1)
+        if unified_port is not None and unified_port > 65535:
+            raise ValueError(f"Node '{node_id}' unified_node_port must be <= 65535")
+        unified_scheme_raw = row.get("unified_node_scheme")
+        unified_scheme = str(unified_scheme_raw).strip().lower() if unified_scheme_raw else None
+        if unified_scheme is not None and unified_scheme not in {"http", "https"}:
+            raise ValueError(f"Node '{node_id}' unified_node_scheme must be 'http' or 'https'")
+        unified_token_env = str(row["unified_node_token_env"]).strip() if row.get("unified_node_token_env") else None
+        unified_ca_file_env = str(row["unified_node_ca_file_env"]).strip() if row.get("unified_node_ca_file_env") else None
+        sip_public_ip = str(row["sip_public_ip"]).strip() if row.get("sip_public_ip") else None
+
         provider = validate_provider_spec(node_id, row.get("provider"))
         if provider.identity in seen_providers:
             raise ValueError(f"Duplicate provider target detected on node '{node_id}'")
@@ -425,9 +505,72 @@ def _parse_nodes(raw_nodes: Any) -> tuple[NodeConfig, ...]:
                 emergency_at=_require_int(row, "emergency_at", None, minimum=1),
                 test_endpoint=test_endpoint,
                 provider=provider,
+                unified_node_port=unified_port,
+                unified_node_scheme=unified_scheme,
+                unified_node_token_env=unified_token_env,
+                unified_node_ca_file_env=unified_ca_file_env,
+                sip_public_ip=sip_public_ip,
             )
         )
     return tuple(nodes)
+
+
+def _parse_platform(raw: dict[str, Any], base_dir: Path) -> PlatformConfig:
+    rec_dir = _resolve_path(base_dir, str(raw.get("recordings_dir", "./data/recordings")))
+    assert rec_dir is not None
+    return PlatformConfig(
+        enabled=_require_bool(raw, "enabled", True),
+        public_base_url=str(raw.get("public_base_url") or "").strip().rstrip("/"),
+        recordings_dir=rec_dir,
+        gcs_bucket_env=str(raw.get("gcs_bucket_env", "GCS_RECORDINGS_BUCKET")).strip() or "GCS_RECORDINGS_BUCKET",
+        worker_token_env=str(raw.get("worker_token_env", "HEADROOM_WORKER_TOKEN")).strip() or "HEADROOM_WORKER_TOKEN",
+        recording_url_ttl_seconds=int(_require_int(raw, "recording_url_ttl_seconds", 3600, minimum=60) or 3600),
+        webhook_timeout_seconds=_require_number(raw, "webhook_timeout_seconds", 8.0, minimum=0.5, exclusive_min=False),
+        inbound_context_timeout_seconds=_require_number(
+            raw, "inbound_context_timeout_seconds", 3.0, minimum=0.5, exclusive_min=False
+        ),
+        routing_slot_start=int(_require_int(raw, "routing_slot_start", 770001, minimum=1000) or 770001),
+        routing_slot_count=int(_require_int(raw, "routing_slot_count", 30, minimum=1) or 30),
+        routing_slot_ttl_seconds=int(_require_int(raw, "routing_slot_ttl_seconds", 30, minimum=5) or 30),
+        default_max_call_seconds=int(_require_int(raw, "default_max_call_seconds", 600, minimum=30) or 600),
+        trai_window_start=str(raw.get("trai_window_start", "08:00")).strip(),
+        trai_window_end=str(raw.get("trai_window_end", "19:00")).strip(),
+        outbox_batch_size=int(_require_int(raw, "outbox_batch_size", 20, minimum=1) or 20),
+    )
+
+
+def _parse_telephony(raw: dict[str, Any]) -> TelephonyConfig:
+    return TelephonyConfig(
+        vobiz_max_cps=_require_number(raw, "vobiz_max_cps", 1.0, minimum=0.1, exclusive_min=False),
+        vobiz_max_concurrent_calls=int(_require_int(raw, "vobiz_max_concurrent_calls", 3, minimum=1) or 3),
+        vobiz_webhook_token_env=str(raw.get("vobiz_webhook_token_env", "VOBIZ_WEBHOOK_TOKEN")).strip()
+        or "VOBIZ_WEBHOOK_TOKEN",
+        vobiz_default_sip_port=int(_require_int(raw, "vobiz_default_sip_port", 5060, minimum=1) or 5060),
+        trai_override_env=str(raw.get("trai_override_env", "HEADROOM_ALLOW_OFF_HOURS_OUTBOUND")).strip()
+        or "HEADROOM_ALLOW_OFF_HOURS_OUTBOUND",
+    )
+
+
+def _parse_ai(raw: dict[str, Any]) -> AiConfig:
+    return AiConfig(
+        openai_api_key_env=str(raw.get("openai_api_key_env", "OPENAI_API_KEY")).strip() or "OPENAI_API_KEY",
+        openai_base_url=str(raw.get("openai_base_url", "https://api.openai.com/v1")).strip().rstrip("/"),
+        default_studio_model=str(raw.get("default_studio_model", "gpt-6-luna")).strip() or "gpt-6-luna",
+        default_analyzer_model=str(raw.get("default_analyzer_model", "gpt-6-luna")).strip() or "gpt-6-luna",
+        request_timeout_seconds=_require_number(raw, "request_timeout_seconds", 45.0, minimum=1.0, exclusive_min=False),
+    )
+
+
+def _parse_pricing(raw: dict[str, Any]) -> PricingConfig:
+    return PricingConfig(
+        usd_to_inr=_require_number(raw, "usd_to_inr", 85.0, minimum=1.0, exclusive_min=False),
+        llm_input_per_1m_usd=_require_number(raw, "llm_input_per_1m_usd", 0.40, minimum=0.0),
+        llm_cached_per_1m_usd=_require_number(raw, "llm_cached_per_1m_usd", 0.10, minimum=0.0),
+        llm_output_per_1m_usd=_require_number(raw, "llm_output_per_1m_usd", 1.60, minimum=0.0),
+        stt_per_min_usd=_require_number(raw, "stt_per_min_usd", 0.006, minimum=0.0),
+        tts_per_10k_chars_usd=_require_number(raw, "tts_per_10k_chars_usd", 0.195, minimum=0.0),
+        vobiz_sip_per_min_inr=_require_number(raw, "vobiz_sip_per_min_inr", 0.38, minimum=0.0),
+    )
 
 
 @dataclass
@@ -441,6 +584,10 @@ class Config:
     qualification: QualificationConfig
     schedule: Schedule
     nodes: tuple[NodeConfig, ...]
+    platform: PlatformConfig = PlatformConfig()
+    telephony: TelephonyConfig = TelephonyConfig()
+    ai: AiConfig = AiConfig()
+    pricing: PricingConfig = PricingConfig()
 
     @classmethod
     def read(cls, path: str | Path) -> "Config":
@@ -455,6 +602,10 @@ class Config:
         scaling = _parse_scaling(raw.get("scaling") or {}, len(nodes))
         qualification = _parse_qualification(raw.get("qualification") or {}, base_dir)
         schedule = Schedule.from_config(raw.get("schedule") or {})
+        platform = _parse_platform(raw.get("platform") or {}, base_dir)
+        telephony = _parse_telephony(raw.get("telephony") or {})
+        ai = _parse_ai(raw.get("ai") or {})
+        pricing = _parse_pricing(raw.get("pricing") or {})
         return cls(
             path=cfg_path,
             server=server,
@@ -463,6 +614,10 @@ class Config:
             qualification=qualification,
             schedule=schedule,
             nodes=nodes,
+            platform=platform,
+            telephony=telephony,
+            ai=ai,
+            pricing=pricing,
         )
 
     def node(self, node_id: str) -> NodeConfig | None:
