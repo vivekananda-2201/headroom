@@ -1,6 +1,7 @@
 """Tests for Blueprint v2 normalization, legacy 015_agent_studio upgrade, and prompt compilation."""
 
 from headroom.blueprint import (
+    claim_guards_by_outcome,
     compile_end_call_schema,
     compile_system_prompt,
     has_custom_greeting,
@@ -79,3 +80,40 @@ def test_blueprint_validation_rejects_invalid_direction() -> None:
     bp["direction"] = "sideways"
     errors = validate_blueprint(bp)
     assert any("direction" in e for e in errors)
+
+
+def test_claim_guards_handle_bool_str_list_and_outcomes_requires_tool() -> None:
+    raw = {
+        "tools": {
+            "webhook_tools": [
+                {"name": "legacy_bool_true", "requires_claim_guard": True},
+                {"name": "legacy_bool_false", "requires_claim_guard": False},
+                {"name": "single_str", "requires_claim_guard": "complaint_logged"},
+                {"name": "multi_list", "requires_claim_guard": ["order_placed", "CALLBACK_REQUESTED"]},
+            ]
+        },
+        "output_schema": {
+            "outcomes": [
+                {"code": "QUALIFIED_ENQUIRY", "label": "Enquiry", "requires_tool": ["register_enquiry"]},
+                {"code": "DNC", "label": "DNC", "requires_tool": "mark_do_not_call"},
+            ]
+        },
+    }
+    # Must NOT raise TypeError even before normalize_blueprint().
+    direct = claim_guards_by_outcome(raw)
+    assert direct["COMPLAINT_LOGGED"] == {"single_str"}
+    assert direct["ORDER_PLACED"] == {"multi_list"}
+    assert direct["CALLBACK_REQUESTED"] == {"multi_list"}
+    assert direct["QUALIFIED_ENQUIRY"] == {"register_enquiry"}
+    assert direct["DNC"] == {"mark_do_not_call"}
+
+    bp = normalize_blueprint(raw)
+    by_name = {t["name"]: t["requires_claim_guard"] for t in bp["tools"]["webhook_tools"]}
+    assert by_name["legacy_bool_true"] == []
+    assert by_name["legacy_bool_false"] == []
+    assert by_name["single_str"] == ["COMPLAINT_LOGGED"]
+    assert by_name["multi_list"] == ["ORDER_PLACED", "CALLBACK_REQUESTED"]
+
+    prompt = compile_system_prompt(bp, {"company_name": "Acme"})
+    assert "Outcome QUALIFIED_ENQUIRY requires one of these tools to succeed first: register_enquiry" in prompt
+    assert "Outcome COMPLAINT_LOGGED requires one of these tools to succeed first: single_str" in prompt

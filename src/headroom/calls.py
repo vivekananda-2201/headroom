@@ -11,6 +11,7 @@ from .blueprint import (
     compile_end_call_schema,
     compile_system_prompt,
     normalize_blueprint,
+    normalize_claim_guards,
     validate_blueprint,
 )
 from .config import Config, NodeConfig
@@ -447,6 +448,43 @@ class CallOrchestrator:
         if call is None:
             return None
 
+        bp = call["blueprint"]
+        try:
+            system_prompt = compile_system_prompt(bp, call["variables"], call["caller_history"])
+            end_call_schema = compile_end_call_schema(bp)
+            # Strip webhook URLs before returning bundle to Voice VM (zero product URLs on Voice VMs).
+            safe_tools = [
+                {
+                    "name": str(t.get("name")),
+                    "description": str(t.get("description") or ""),
+                    "parameters": dict(t.get("parameters") or {"type": "object", "properties": {}}),
+                    "requires_claim_guard": normalize_claim_guards(t.get("requires_claim_guard")),
+                }
+                for t in (bp.get("tools") or {}).get("webhook_tools") or []
+                if t.get("name")
+            ]
+            safe_bp = dict(bp)
+            safe_bp["tools"] = {
+                **dict(bp.get("tools") or {}),
+                "webhook_tools": safe_tools,
+            }
+        except Exception as exc:
+            log.exception("Failed compiling runtime bundle for call %s; rolling back call and lease", call["call_id"])
+            await self.complete_call(
+                call["call_id"],
+                status="failed",
+                outcome="FAILED",
+                failure_reason=f"claim_compile_error: {str(exc)[:240]}",
+                duration_seconds=0,
+                language=call["language"],
+                extracted_data={},
+                turns=[],
+                usage={},
+                latency={},
+                recording_ref=None,
+            )
+            raise
+
         if call.get("lease_id"):
             try:
                 active_ttl = min(self.config.scaling.max_lease_lifetime_seconds, int(call["max_duration_seconds"]) + 180)
@@ -454,24 +492,6 @@ class CallOrchestrator:
             except Exception:
                 log.warning("Could not activate lease %s for call %s", call.get("lease_id"), call["call_id"])
 
-        bp = call["blueprint"]
-        system_prompt = compile_system_prompt(bp, call["variables"], call["caller_history"])
-        # Strip webhook URLs before returning bundle to Voice VM (zero product URLs on Voice VMs).
-        safe_tools = [
-            {
-                "name": str(t.get("name")),
-                "description": str(t.get("description") or ""),
-                "parameters": dict(t.get("parameters") or {"type": "object", "properties": {}}),
-                "requires_claim_guard": list(t.get("requires_claim_guard") or []),
-            }
-            for t in (bp.get("tools") or {}).get("webhook_tools") or []
-            if t.get("name")
-        ]
-        safe_bp = dict(bp)
-        safe_bp["tools"] = {
-            **dict(bp.get("tools") or {}),
-            "webhook_tools": safe_tools,
-        }
         return {
             "call_id": call["call_id"],
             "app_id": call["app_id"],
@@ -484,7 +504,7 @@ class CallOrchestrator:
             "variables": call["variables"],
             "caller_history": call["caller_history"],
             "system_prompt": system_prompt,
-            "end_call_schema": compile_end_call_schema(bp),
+            "end_call_schema": end_call_schema,
         }
 
     async def complete_call(

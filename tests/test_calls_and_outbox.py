@@ -210,3 +210,29 @@ async def test_recording_range_transfer_and_admin_cleanup(tmp_path: Path, monkey
         dn = await client.delete("/v1/admin/numbers/%2B918064269997", headers={"Authorization": "Bearer adm_tok_test_123456"})
         assert dn.status == 200
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_claim_compile_error_rolls_back_call_lease_slot_and_enqueues_failed_webhook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import headroom.calls as calls_mod
+
+    store, pstore, webhooks, orch, _app = _make_orchestrator(tmp_path, monkeypatch, {"status": "dialing"})
+    xml_ok = await orch.handle_inbound_vobiz({"To": "+918064269997", "From": "+919876543210", "CallUUID": "u_fail"})
+    assert "sip:770001@" in xml_ok
+    assert len(store.list_leases(state_filter="live")) == 1
+
+    monkeypatch.setattr(calls_mod, "compile_system_prompt", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        await orch.claim_worker_call(routing_slot="770001", room_name="hrc-in-fail")
+
+    # Lease must be released, routing slot freed, call marked failed, and failed webhook enqueued.
+    assert store.list_leases(state_filter="live") == []
+    assert all(s["state"] == "free" for s in pstore.list_routing_slots())
+    outbox = pstore.due_outbox_events()
+    assert len(outbox) == 1
+    assert outbox[0]["event_type"] == "call.completed"
+    assert outbox[0]["payload"]["status"] == "failed"
+    store.close()

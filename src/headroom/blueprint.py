@@ -195,6 +195,29 @@ def code_to_lang(raw: str | None, default: str = "Telugu") -> str:
     return CODE_TO_LANG_NAME.get(code, str(raw).strip() or default)
 
 
+def normalize_claim_guards(raw: Any) -> list[str]:
+    """Normalize requires_claim_guard (list/tuple/set, str, bool, or None) to outcome code list."""
+    if raw is None or isinstance(raw, bool):
+        return []
+    if isinstance(raw, str):
+        code = raw.strip().upper()
+        return [code] if code else []
+    if isinstance(raw, (list, tuple, set)):
+        out: list[str] = []
+        for item in raw:
+            code = str(item).strip().upper()
+            if code and code not in out:
+                out.append(code)
+        return out
+    return []
+
+
+def _normalize_tool_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    out = dict(entry)
+    out["requires_claim_guard"] = normalize_claim_guards(out.get("requires_claim_guard"))
+    return out
+
+
 def normalize_blueprint(
     raw: dict[str, Any] | None,
     *,
@@ -269,7 +292,7 @@ def normalize_blueprint(
         preset_tools.append("end_call")
 
     webhook_tools: list[dict[str, Any]] = [
-        dict(t) for t in (tools_src.get("webhook_tools") or []) if isinstance(t, dict) and t.get("name")
+        _normalize_tool_entry(t) for t in (tools_src.get("webhook_tools") or []) if isinstance(t, dict) and t.get("name")
     ]
     if tool_webhooks:
         by_name = {str(t["name"]): t for t in webhook_tools}
@@ -278,7 +301,7 @@ def normalize_blueprint(
                 name = str(tw["name"])
                 merged = dict(by_name.get(name, {}))
                 merged.update(tw)
-                by_name[name] = merged
+                by_name[name] = _normalize_tool_entry(merged)
         webhook_tools = list(by_name.values())
 
     tools = {
@@ -528,10 +551,25 @@ def claim_guards_by_outcome(blueprint: dict[str, Any]) -> dict[str, set[str]]:
         t_name = str(wt.get("name") or "").strip()
         if not t_name:
             continue
-        for outcome_code in wt.get("requires_claim_guard") or []:
-            code = str(outcome_code).strip().upper()
-            if code:
-                mapping.setdefault(code, set()).add(t_name)
+        for outcome_code in normalize_claim_guards(wt.get("requires_claim_guard")):
+            mapping.setdefault(outcome_code, set()).add(t_name)
+    for outcome in (blueprint.get("output_schema") or {}).get("outcomes") or []:
+        if not isinstance(outcome, dict):
+            continue
+        code = str(outcome.get("code") or "").strip().upper()
+        if not code:
+            continue
+        req_tools = outcome.get("requires_tool")
+        if isinstance(req_tools, str):
+            tool_names = [req_tools]
+        elif isinstance(req_tools, (list, tuple, set)):
+            tool_names = list(req_tools)
+        else:
+            tool_names = []
+        for tn in tool_names:
+            clean = str(tn).strip()
+            if clean:
+                mapping.setdefault(code, set()).add(clean)
     return mapping
 
 
