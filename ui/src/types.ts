@@ -198,16 +198,18 @@ export interface OutboxItem {
 }
 
 export interface UsageSummary {
-  total_calls?: number;
-  total_minutes?: number;
-  total_cost_inr?: number;
-  estimated_cost_inr?: number;
-  llm_input_tokens?: number;
-  llm_cached_tokens?: number;
-  llm_output_tokens?: number;
-  stt_audio_seconds?: number;
-  tts_characters?: number;
-  by_kind?: Record<string, { count?: number; cost_inr?: number; estimated_cost_inr?: number }>;
+  totals?: {
+    events?: number;
+    duration_seconds?: number;
+    stt_audio_seconds?: number;
+    llm_input_tokens?: number;
+    llm_cached_tokens?: number;
+    llm_output_tokens?: number;
+    tts_characters?: number;
+    sip_minutes_billed?: number;
+    estimated_cost_inr?: number;
+  };
+  buckets?: Array<Record<string, unknown>>;
   [key: string]: unknown;
 }
 

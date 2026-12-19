@@ -29,7 +29,8 @@ export function OverviewView({ overview, onRefresh, notify }: Props) {
   const [busyKey, setBusyKey] = useState<string>("");
   const { fleet, pacer, policy_state: ps, usage_summary_today: usage, nodes, routing_slots: slots } = overview;
 
-  const costInr = Number(usage.estimated_cost_inr ?? usage.total_cost_inr ?? 0);
+  const costInr = Number(usage.totals?.estimated_cost_inr ?? 0);
+  const eventsToday = Number(usage.totals?.events ?? 0);
   const activeTotal = fleet.active_inbound + fleet.active_outbound + fleet.provisional_inbound + fleet.provisional_outbound;
   const occupiedSlots = slots.filter((s) => s.state !== "free").length;
 
@@ -111,7 +112,7 @@ export function OverviewView({ overview, onRefresh, notify }: Props) {
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">Today&apos;s Cost ({overview.ist_date})</div>
           <div className="mt-1 tabular-nums text-lg font-semibold text-white">₹{costInr.toFixed(2)}</div>
-          <div className="mt-1 text-[11px] text-slate-400">Outbound: {ps.outbound_allowed ? <span className="text-emerald-400">open</span> : <span className="text-amber-300">{ps.outbound_block_reason || "closed"}</span>}</div>
+          <div className="mt-1 text-[11px] text-slate-400">{eventsToday} events &middot; Out: {ps.outbound_allowed ? <span className="text-emerald-400">open</span> : <span className="text-amber-300">{ps.outbound_block_reason || "closed"}</span>}</div>
         </div>
       </div>
 
