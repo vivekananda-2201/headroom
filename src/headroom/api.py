@@ -140,7 +140,7 @@ def create_app(
         except HeadroomError as exc:
             return web.json_response(exc.to_payload(), status=exc.status_code)
 
-    app = web.Application(middlewares=[error_middleware])
+    app = web.Application(middlewares=[error_middleware], client_max_size=55 * 1024 * 1024)
 
     async def health(_request: web.Request) -> web.Response:
         is_ok = bool(runtime_state.get("running", False) and runtime_state.get("is_leader", False))

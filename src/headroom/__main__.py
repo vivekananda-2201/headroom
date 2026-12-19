@@ -81,7 +81,7 @@ async def serve(config: Config) -> None:
         }
 
     app = create_app(config, store, controller, runtime_state, platform_services=platform_services)
-    runner = web.AppRunner(app, client_max_size=55 * 1024 * 1024)
+    runner = web.AppRunner(app)
     await runner.setup()
     ssl_ctx = _build_ssl_context(config)
     site = web.TCPSite(runner, config.server.host, config.server.port, ssl_context=ssl_ctx)
