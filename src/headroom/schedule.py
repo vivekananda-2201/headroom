@@ -6,6 +6,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 DAY_MINUTES = 24 * 60
+DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def weekday_names_to_ints(days_off: tuple[str, ...] | list[str]) -> frozenset[int]:
+    """Return allowed weekday integers (0=Mon..6=Sun) excluding named days off."""
+    excluded = {DAY_NAMES.index(str(d).strip().lower()[:3]) for d in days_off if str(d).strip().lower()[:3] in DAY_NAMES}
+    return frozenset(d for d in range(7) if d not in excluded)
 
 
 def parse_clock(value: Any) -> int:
@@ -77,6 +84,31 @@ class Schedule:
 
         tz_name = str(data.get("timezone", "UTC"))
         return cls(enabled=enabled, tz=ZoneInfo(tz_name), warm=warm, opens=opens, closes=closes, days=days, maintenance=tuple(blocked))
+
+    @classmethod
+    def from_policy(
+        cls,
+        *,
+        tz_name: str,
+        service_start: str,
+        service_end: str,
+        warmup_minutes_before: int = 10,
+        days_off: tuple[str, ...] | list[str] = (),
+        maintenance: tuple[MaintenanceWindow, ...] = (),
+    ) -> "Schedule":
+        opens = parse_clock(service_start)
+        closes = parse_clock(service_end)
+        warm = max(0, opens - max(0, int(warmup_minutes_before)))
+        days = weekday_names_to_ints(days_off) or frozenset(range(7))
+        return cls(
+            enabled=True,
+            tz=ZoneInfo(tz_name),
+            warm=warm,
+            opens=opens,
+            closes=closes,
+            days=days,
+            maintenance=maintenance,
+        )
 
     @property
     def label(self) -> str:

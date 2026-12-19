@@ -11,6 +11,7 @@ import httpx
 from .config import Config, NodeConfig
 from .leases import NodeBusyError, NodeNotFoundError, utc_now
 from .node_client import NodeClient
+from .policy import PolicyState, RuntimePolicyManager
 from .power import FleetPowerRouter, PowerProvider
 from .qualification import ProbeCallable, qualify, run_probe
 from .store import StateStore
@@ -29,17 +30,41 @@ class FleetController:
         power: PowerProvider | None = None,
         node_client: NodeClient | None = None,
         probe: ProbeCallable | None = None,
+        policy_manager: RuntimePolicyManager | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.power: Any = power or FleetPowerRouter()
         self.nodes = node_client or NodeClient(timeout_seconds=config.server.request_timeout_seconds)
         self.probe_fn = probe or (lambda node, count, phase: run_probe(self.config.qualification, node, count, phase))
+        self.policy_manager = policy_manager
+        self.latest_telemetry: dict[str, dict[str, Any]] = {}
         self._qual_tasks: dict[str, asyncio.Task[tuple[int, str]]] = {}
         self._manual_qual_nodes: set[str] = set()
         self._wake_event = asyncio.Event()
         self._urgent_lock = threading.Lock()
         self._pending_urgent_wake = False
+
+    def current_policy_state(self, now: datetime | None = None) -> PolicyState:
+        current = now or utc_now()
+        if self.policy_manager is not None:
+            return self.policy_manager.evaluate(current)
+        in_service = self.config.schedule.allows(current, warmup=True)
+        return PolicyState(
+            current_mode="in_service" if in_service else "off_hours",
+            reason="schedule",
+            active_holiday_name="",
+            effective_min_warm_nodes=(
+                self.config.scaling.min_warm_nodes if in_service else self.config.scaling.off_hours_min_warm_nodes
+            ),
+            manage_power=bool(self.config.server.manage_power),
+            reserved_inbound_slots=int(self.config.scaling.reserved_inbound_slots),
+            idle_minutes=int(self.config.scaling.idle_minutes),
+            outbound_allowed=self.config.schedule.allows(current, warmup=False),
+            outbound_block_reason="" if self.config.schedule.allows(current, warmup=False) else "trai_window_closed",
+            next_transition_at_ist=None,
+            schedule_label=self.config.schedule.label,
+        )
 
     def request_urgent_wake(self) -> None:
         """Signal controller from HTTP handlers to wake sleeping capacity immediately."""
@@ -242,6 +267,7 @@ class FleetController:
 
         power_info = await asyncio.to_thread(self.power.describe, node)
         if power_info.state != "RUNNING":
+            self.latest_telemetry.pop(node.id, None)
             await asyncio.to_thread(self.store.update_node_offline, node.id, power_info.state, power_info.machine_type, now)
             return None
 
@@ -250,6 +276,29 @@ class FleetController:
             health = (await self.nodes.ready(node)).to_health_dict()
         except Exception:
             log.warning("Node %s ready check failed while power=RUNNING", node.id)
+
+        # Guard 2: poll host telemetry from unified_node_port (5097) when configured, else legacy ready payload.
+        if node.unified_node_port is not None:
+            try:
+                uni_raw = await self.nodes.ready_raw(node, unified=True)
+                self.latest_telemetry[node.id] = {
+                    "cpu_percent": uni_raw.get("cpu_percent"),
+                    "ram_used_mb": uni_raw.get("ram_used_mb"),
+                    "ram_total_mb": uni_raw.get("ram_total_mb"),
+                    "disk_free_gb": uni_raw.get("disk_free_gb"),
+                    "load_1m": uni_raw.get("load_1m"),
+                    "version": uni_raw.get("version") or uni_raw.get("release"),
+                    "sip_public_ip": uni_raw.get("sip_public_ip"),
+                    "unified_active_calls": uni_raw.get("active_calls"),
+                    "source": "unified",
+                }
+            except Exception:
+                log.debug("Unified telemetry poll skipped for %s", node.id)
+        elif health is not None:
+            self.latest_telemetry[node.id] = {
+                "version": health.get("release"),
+                "source": "legacy",
+            }
 
         computed_fp = (
             self.config.fingerprint(node, health, power_info.machine_type)
@@ -360,9 +409,105 @@ class FleetController:
             except httpx.HTTPError:
                 log.warning("Failed to reconcile active lease %s on %s", lease.lease_id, lease.node_id)
 
-    async def ensure_started(self, node: NodeConfig, now: datetime, *, urgent: bool = False) -> bool:
+    async def manual_start_node(self, node_id: str, now: datetime | None = None) -> dict[str, Any]:
+        """Manually boot a stopped VM and reset idle_since=now so cooldown starts fresh (Guard 4)."""
+        current = now or utc_now()
+        node = self.config.node(node_id)
+        if node is None:
+            raise NodeNotFoundError(f"Unknown node {node_id!r}")
+        state = await asyncio.to_thread(self.store.get_node, node_id)
+        if state is not None and state.power_state in {"RUNNING", "STARTING"}:
+            raise NodeBusyError(f"Node '{node_id}' is already {state.power_state}")
+        await asyncio.to_thread(
+            self.store.set_node_timers,
+            node.id,
+            current,
+            boot_since=current,
+            idle_since=current,
+            power_state="STARTING",
+        )
+        await asyncio.to_thread(self.power.start, node)
+        return {"ok": True, "node_id": node.id, "power_state": "STARTING", "idle_since": current.isoformat()}
+
+    async def manual_stop_node(
+        self,
+        node_id: str,
+        *,
+        drain_first: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Stop a VM safely: refuse with 409 if active calls exist unless drain_first=True (Guard 4 warning)."""
+        current = now or utc_now()
+        node = self.config.node(node_id)
+        if node is None:
+            raise NodeNotFoundError(f"Unknown node {node_id!r}")
+        state = await asyncio.to_thread(self.store.get_node, node_id)
+        if state is None or state.power_state != "RUNNING":
+            raise NodeBusyError(f"Node '{node_id}' is not RUNNING")
+
+        pstate = self.current_policy_state(current)
+        node_idx = next((i for i, n in enumerate(self.config.nodes) if n.id == node_id), 999)
+        reboot_warning = ""
+        if pstate.manage_power and node_idx < pstate.effective_min_warm_nodes:
+            reboot_warning = (
+                f"manage_power is enabled and effective_min_warm_nodes={pstate.effective_min_warm_nodes}; "
+                "the next controller tick will re-boot this VM unless you switch to Force Full Shutdown or disable manage_power."
+            )
+
+        snap = await asyncio.to_thread(
+            self.store.fleet_snapshot,
+            tuple(n.id for n in self.config.nodes),
+            pstate.reserved_inbound_slots,
+            current,
+        )
+        db_row = next((r for r in snap.nodes if r["id"] == node_id), None)
+        db_live = int(db_row["occupied_slots"]) if db_row else 0
+        remote_live = 0
+        try:
+            remote_live = int((await self.nodes.ready(node)).active_calls)
+        except Exception:
+            pass
+        if node.unified_node_port is not None:
+            try:
+                remote_live += int((await self.nodes.ready_raw(node, unified=True)).get("active_calls") or 0)
+            except Exception:
+                pass
+        total_active = max(db_live, remote_live)
+
+        if total_active > 0:
+            if not drain_first:
+                raise NodeBusyError(
+                    f"Node '{node_id}' has {total_active} active call(s); pass drain_first=true to drain before stopping"
+                )
+            drain_res = await self.set_admin_drain(node_id, True, current)
+            return {
+                "ok": True,
+                "node_id": node_id,
+                "status": "draining",
+                "active_calls": total_active,
+                "draining": drain_res["draining"],
+                "warning": reboot_warning or None,
+            }
+
+        stopped = await self.stop_idle(node, current, ignore_manage_power=True)
+        if not stopped:
+            raise NodeBusyError(f"Could not stop node '{node_id}'; verify live calls are zero and node is reachable")
+        return {
+            "ok": True,
+            "node_id": node_id,
+            "status": "stopping",
+            "active_calls": 0,
+            "warning": reboot_warning or None,
+        }
+
+    async def manual_release_lease(self, lease_id: str, now: datetime | None = None) -> dict[str, Any]:
+        released = await asyncio.to_thread(self.store.release_lease, lease_id, now or utc_now())
+        return {"ok": True, "lease_id": lease_id, "state": released.state}
+
+    async def ensure_started(self, node: NodeConfig, now: datetime, *, urgent: bool = False, manage_power: bool | None = None) -> bool:
         """Boot a TERMINATED VM if manage_power is enabled and cooldown/boot guard allows."""
-        if not self.config.server.manage_power:
+        mp = self.config.server.manage_power if manage_power is None else manage_power
+        if not mp:
             return False
         state = await asyncio.to_thread(self.store.get_node, node.id)
         if state is None or state.power_state != "TERMINATED":
@@ -383,9 +528,17 @@ class FleetController:
         await asyncio.to_thread(self.power.start, node)
         return True
 
-    async def stop_idle(self, node: NodeConfig, now: datetime) -> bool:
+    async def stop_idle(
+        self,
+        node: NodeConfig,
+        now: datetime,
+        *,
+        manage_power: bool | None = None,
+        ignore_manage_power: bool = False,
+    ) -> bool:
         """Atomically lock draining=True when live_leases==0, verify remote active_calls==0, then stop VM."""
-        if not self.config.server.manage_power:
+        mp = self.config.server.manage_power if manage_power is None else manage_power
+        if not ignore_manage_power and not mp:
             return False
 
         locked_for_drain = await asyncio.to_thread(self.store.begin_auto_drain_for_stop, node.id, now)
@@ -437,16 +590,21 @@ class FleetController:
     async def tick(self, now: datetime | None = None) -> dict[str, Any]:
         """Execute one full fleet reconciliation, commissioning, scaling, and cleanup cycle."""
         current = now or utc_now()
+        if self.policy_manager is not None:
+            await asyncio.to_thread(self.policy_manager.refresh)
+        pstate = self.current_policy_state(current)
         node_order = tuple(n.id for n in self.config.nodes)
-        in_service = self.config.schedule.allows(current, warmup=True)
-        effective_min_warm = (
-            self.config.scaling.min_warm_nodes if in_service else self.config.scaling.off_hours_min_warm_nodes
-        )
+        in_service = pstate.in_service
+        full_shutdown = pstate.current_mode == "full_shutdown"
+        manage_power = pstate.manage_power
+        reserved_in = pstate.reserved_inbound_slots
+        idle_minutes = pstate.idle_minutes
+        effective_min_warm = 0 if full_shutdown else pstate.effective_min_warm_nodes
 
         health_by_id: dict[str, dict[str, Any] | None] = {}
         for node in self.config.nodes:
             try:
-                health_by_id[node.id] = await self.refresh_node(node, current, in_service)
+                health_by_id[node.id] = await self.refresh_node(node, current, in_service and not full_shutdown)
             except Exception:
                 log.exception("Failed refreshing node %s", node.id)
                 health_by_id[node.id] = None
@@ -458,7 +616,7 @@ class FleetController:
         snapshot = await asyncio.to_thread(
             self.store.fleet_snapshot,
             node_order,
-            self.config.scaling.reserved_inbound_slots,
+            reserved_in,
             current,
         )
         occupancy = {row["id"]: int(row["occupied_slots"]) for row in snapshot.nodes}
@@ -477,15 +635,15 @@ class FleetController:
 
         node_states = {s.node_id: s for s in await asyncio.to_thread(self.store.list_nodes, node_order)}
 
-        # 1) Warm floor startup (fixes legacy break bug).
-        if in_service or effective_min_warm > 0:
+        # 1) Warm floor startup (skipped cleanly during full_shutdown).
+        if not full_shutdown and (in_service or effective_min_warm > 0):
             for warm_node in self.config.nodes[:effective_min_warm]:
                 st = node_states.get(warm_node.id)
                 if st and st.power_state == "TERMINATED":
-                    await self.ensure_started(warm_node, current, urgent=False)
+                    await self.ensure_started(warm_node, current, urgent=False, manage_power=manage_power)
 
         # 2) Commission at most one unverified overflow node during service hours.
-        if in_service and not any(t and not t.done() for t in self._qual_tasks.values()):
+        if in_service and not full_shutdown and not any(t and not t.done() for t in self._qual_tasks.values()):
             unverified_overflow = [
                 n for n in self.config.nodes[effective_min_warm:]
                 if node_states.get(n.id) and not node_states[n.id].verified_fingerprint
@@ -493,14 +651,14 @@ class FleetController:
             if unverified_overflow and not any(
                 node_states[n.id].power_state in {"RUNNING", "STARTING"} for n in unverified_overflow
             ):
-                await self.ensure_started(unverified_overflow[0], current, urgent=False)
+                await self.ensure_started(unverified_overflow[0], current, urgent=False, manage_power=manage_power)
 
         # 3) Urgent wake when capacity ran short or inbound consumed into headroom.
-        if urgent_demanded and (in_service or self.config.scaling.allow_off_hours_wake):
+        if not full_shutdown and urgent_demanded and (in_service or self.config.scaling.allow_off_hours_wake):
             for node in self.config.nodes:
                 st = node_states.get(node.id)
                 if st and st.power_state == "TERMINATED":
-                    if await self.ensure_started(node, current, urgent=True):
+                    if await self.ensure_started(node, current, urgent=True, manage_power=manage_power):
                         break
 
         # 4) Reactive fleet-wide inbound headroom check + pairwise prewarm/emergency hysteresis.
@@ -512,14 +670,15 @@ class FleetController:
         )
         headroom_low = (
             in_service
+            and not full_shutdown
             and total_live > 0
-            and snapshot.available_inbound_headroom < self.config.scaling.reserved_inbound_slots
+            and snapshot.available_inbound_headroom < reserved_in
         )
         if headroom_low:
             for node in self.config.nodes:
                 st = node_states.get(node.id)
                 if st and st.power_state == "TERMINATED":
-                    if await self.ensure_started(node, current, urgent=True):
+                    if await self.ensure_started(node, current, urgent=True, manage_power=manage_power):
                         break
 
         urgent_targets: set[str] = set()
@@ -530,10 +689,10 @@ class FleetController:
             if state is None:
                 continue
 
-            if not in_service and state.qualifying and node.id in self._qual_tasks and node.id not in self._manual_qual_nodes:
+            if (not in_service or full_shutdown) and state.qualifying and node.id in self._qual_tasks and node.id not in self._manual_qual_nodes:
                 self._qual_tasks[node.id].cancel()
 
-            if in_service and idx > 0:
+            if in_service and not full_shutdown and idx > 0:
                 prev = self.config.nodes[idx - 1]
                 prev_state = node_states.get(prev.id)
                 if prev_state and prev_state.verified_capacity > 0:
@@ -550,13 +709,13 @@ class FleetController:
                         prewarm_keep_targets.add(node.id)
 
                     if state.power_state == "TERMINATED" and (urgent or prewarm_needed):
-                        started = await self.ensure_started(node, current, urgent=urgent)
+                        started = await self.ensure_started(node, current, urgent=urgent, manage_power=manage_power)
                         if started:
                             await asyncio.to_thread(self.store.set_node_timers, node.id, current, armed=False)
 
-        # 5) Drain-before-stop for idle nodes beyond effective warm floor.
+        # 5) Drain-before-stop for idle nodes beyond effective warm floor (all nodes during full_shutdown).
         for idx, node in enumerate(self.config.nodes):
-            if idx < effective_min_warm:
+            if not full_shutdown and idx < effective_min_warm:
                 continue
             state = node_states.get(node.id)
             if state is None or state.power_state != "RUNNING" or state.qualifying:
@@ -564,8 +723,8 @@ class FleetController:
             if occupancy.get(node.id, 0) > 0:
                 continue
 
-            if not in_service:
-                await self.stop_idle(node, current)
+            if full_shutdown or not in_service:
+                await self.stop_idle(node, current, manage_power=manage_power)
                 continue
 
             if node.id in prewarm_keep_targets or node.id in urgent_targets:
@@ -573,27 +732,31 @@ class FleetController:
             if not state.idle_since:
                 continue
             idle_elapsed = current - state.idle_since
-            if idle_elapsed < timedelta(minutes=self.config.scaling.idle_minutes):
+            if idle_elapsed < timedelta(minutes=idle_minutes):
                 continue
 
             # Preserve headroom when active traffic exists on earlier nodes.
             free_without_node = snapshot.available_inbound_headroom - (
                 state.verified_capacity if state.is_schedulable else 0
             )
-            if total_live > 0 and free_without_node < self.config.scaling.reserved_inbound_slots:
+            if total_live > 0 and free_without_node < reserved_in:
                 continue
 
-            await self.stop_idle(node, current)
+            await self.stop_idle(node, current, manage_power=manage_power)
 
         final_snap = await asyncio.to_thread(
             self.store.fleet_snapshot,
             node_order,
-            self.config.scaling.reserved_inbound_slots,
+            reserved_in,
             current,
         )
         return {
             "in_service": in_service,
-            "schedule": self.config.schedule.label,
+            "current_mode": pstate.current_mode,
+            "active_holiday_name": pstate.active_holiday_name or None,
+            "next_transition_at_ist": pstate.next_transition_at_ist,
+            "manage_power": manage_power,
+            "schedule": pstate.schedule_label,
             "min_warm_nodes": effective_min_warm,
             "total_capacity": final_snap.total_capacity,
             "ready_nodes": final_snap.ready_nodes,

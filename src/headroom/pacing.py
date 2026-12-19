@@ -27,6 +27,24 @@ class GlobalPacer:
         while self._timestamps and self._timestamps[0] <= cutoff:
             self._timestamps.popleft()
 
+    def update_limits(self, *, max_cps: float, max_concurrent: int) -> None:
+        """Hot-update global pacing bounds atomically under lock."""
+        with self._lock:
+            self.max_cps = max(0.1, float(max_cps))
+            self.max_concurrent = max(1, int(max_concurrent))
+
+    def snapshot(self, *, effective_inflight: int, now_mono: float | None = None) -> dict[str, float | int]:
+        """Return live pacer gauge metrics for Control Center overview."""
+        now = time.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            self._prune(now)
+            return {
+                "max_cps": self.max_cps,
+                "max_concurrent": self.max_concurrent,
+                "effective_inflight": int(effective_inflight),
+                "recent_1s_starts": len(self._timestamps),
+            }
+
     def check_and_reserve_cps(
         self,
         *,

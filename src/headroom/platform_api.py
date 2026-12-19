@@ -15,10 +15,12 @@ from .calls import CallOrchestrator
 from .config import Config
 from .controller import FleetController
 from .leases import HeadroomError, utc_now
+from .log_stream import LogRingBufferHandler
 from .migrations import routing_slot_numbers
 from .platform_store import PlatformStore
+from .policy import RuntimePolicyManager
 from .recordings import RecordingStore
-from .security import generate_app_credentials, normalize_e164, verify_recording_token
+from .security import generate_app_credentials, ist_date_str, normalize_e164, verify_recording_token
 from .telephony_vobiz import verify_vobiz_token
 from .usage import summarize_usage_rows
 from .webhooks import WebhookDispatcher
@@ -97,6 +99,8 @@ def register_platform_routes(
     recordings: RecordingStore,
     ai_service: AiService,
     runtime_state: dict[str, Any],
+    policy_manager: RuntimePolicyManager | None = None,
+    log_handler: LogRingBufferHandler | None = None,
 ) -> None:
     """Attach unified Voice & AI platform endpoints alongside existing legacy Headroom routes."""
 
@@ -488,6 +492,241 @@ def register_platform_routes(
             except Exception as exc:
                 results[node.id] = {"error": str(exc)}
         return web.json_response({"results": results})
+
+    # ---------------- Control Center APIs (/v1/admin/*, loopback-only) ----------------
+
+    async def admin_overview(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        now = utc_now()
+        today_ist = ist_date_str(now)
+        pstate = controller.current_policy_state(now)
+        node_order = tuple(n.id for n in config.nodes)
+
+        snap = await asyncio.to_thread(
+            controller.store.fleet_snapshot, node_order, pstate.reserved_inbound_slots, now
+        )
+        node_records = {
+            rec.node_id: rec for rec in await asyncio.to_thread(controller.store.list_nodes, node_order)
+        }
+        nodes_out: list[dict[str, Any]] = []
+        for row in snap.nodes:
+            nid = str(row["id"])
+            ncfg = config.node(nid)
+            rec = node_records.get(nid)
+            spec = ncfg.provider.settings if ncfg else {}
+            cooldown_rem = 0
+            if rec and rec.cooldown_until and rec.cooldown_until > now:
+                cooldown_rem = int((rec.cooldown_until - now).total_seconds())
+            nodes_out.append(
+                {
+                    **row,
+                    "provider_type": ncfg.provider.type if ncfg else "static",
+                    "instance": str(spec.get("instance") or ""),
+                    "zone": str(spec.get("zone") or ""),
+                    "machine_type": (rec.machine_type if rec else None) or "",
+                    "idle_since": rec.idle_since.isoformat() if (rec and rec.idle_since) else None,
+                    "cooldown_until": rec.cooldown_until.isoformat() if (rec and rec.cooldown_until) else None,
+                    "cooldown_remaining_seconds": cooldown_rem,
+                    "unified_node_port": ncfg.unified_node_port if ncfg else None,
+                    "telemetry": controller.latest_telemetry.get(nid),
+                }
+            )
+
+        leases_raw = await asyncio.to_thread(
+            controller.store.list_leases, state_filter="live", now=now
+        )
+        leases_out = [l.to_dict() for l in leases_raw]
+        slots_out = await asyncio.to_thread(pstore.list_routing_slots)
+        calls_out = await asyncio.to_thread(pstore.list_recent_calls, limit=50)
+        apps_out = await asyncio.to_thread(pstore.list_apps)
+        numbers_out = await asyncio.to_thread(pstore.list_numbers_with_daily_counts, today_ist)
+        usage_rows = await asyncio.to_thread(
+            pstore.usage_summary, date_from=today_ist, date_to=today_ist
+        )
+        outbox_out = await asyncio.to_thread(pstore.list_outbox_attention, limit=50)
+        global_inflight, _ = await asyncio.to_thread(pstore.inflight_counts, now=now)
+        pacer_out = calls.pacer.snapshot(effective_inflight=global_inflight)
+
+        return web.json_response(
+            {
+                "server_time_utc": now.isoformat(),
+                "ist_date": today_ist,
+                "policy_state": pstate.to_dict(),
+                "policy": policy_manager.current.to_dict() if policy_manager is not None else None,
+                "pacer": pacer_out,
+                "fleet": {
+                    "total_capacity": snap.total_capacity,
+                    "ready_nodes": snap.ready_nodes,
+                    "active_inbound": snap.active_inbound,
+                    "active_outbound": snap.active_outbound,
+                    "provisional_inbound": snap.provisional_inbound,
+                    "provisional_outbound": snap.provisional_outbound,
+                    "available_inbound_headroom": snap.available_inbound_headroom,
+                    "available_outbound_slots": snap.available_outbound_slots,
+                    "nodes_waking": snap.nodes_waking,
+                },
+                "nodes": nodes_out,
+                "leases": leases_out,
+                "routing_slots": slots_out,
+                "calls": calls_out,
+                "apps": apps_out,
+                "numbers": numbers_out,
+                "usage_summary_today": summarize_usage_rows(usage_rows),
+                "outbox": outbox_out,
+            }
+        )
+
+    async def admin_get_policy(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        now = utc_now()
+        if policy_manager is None:
+            return web.json_response({"error": "policy_manager_unavailable"}, status=503)
+        await asyncio.to_thread(policy_manager.refresh)
+        return web.json_response(
+            {
+                "policy": policy_manager.current.to_dict(),
+                "policy_state": policy_manager.evaluate(now).to_dict(),
+            }
+        )
+
+    async def admin_put_policy(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        if policy_manager is None:
+            return web.json_response({"error": "policy_manager_unavailable"}, status=503)
+        body = await _json_body(request, required=True)
+        now = utc_now()
+        snap = await asyncio.to_thread(
+            controller.store.fleet_snapshot, tuple(n.id for n in config.nodes), 0, now
+        )
+        try:
+            updated, pstate = await asyncio.to_thread(
+                policy_manager.update, body, total_capacity=snap.total_capacity, now=now
+            )
+        except ValueError as exc:
+            return web.json_response({"error": "validation_error", "detail": str(exc)}, status=400)
+        controller.request_urgent_wake()
+        return web.json_response({"ok": True, "policy": updated.to_dict(), "policy_state": pstate.to_dict()})
+
+    async def admin_node_start(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        node_id = request.match_info["node_id"]
+        res = await controller.manual_start_node(node_id, utc_now())
+        return web.json_response(res, status=202)
+
+    async def admin_node_drain(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        node_id = request.match_info["node_id"]
+        body = await _json_body(request, required=True)
+        drain_flag = body.get("drain")
+        if type(drain_flag) is not bool:
+            raise HeadroomError("'drain' must be a boolean")
+        res = await controller.set_admin_drain(node_id, drain_flag, utc_now())
+        return web.json_response(res, status=200)
+
+    async def admin_node_stop(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        node_id = request.match_info["node_id"]
+        body = await _json_body(request, required=False)
+        drain_first = bool(body.get("drain_first", False))
+        res = await controller.manual_stop_node(node_id, drain_first=drain_first, now=utc_now())
+        return web.json_response(res, status=200)
+
+    async def admin_node_qualify(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        node_id = request.match_info["node_id"]
+        await controller.trigger_manual_qualification(node_id, utc_now())
+        return web.json_response({"node_id": node_id, "status": "started"}, status=202)
+
+    async def admin_lease_release(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        lease_id = request.match_info["lease_id"]
+        res = await controller.manual_release_lease(lease_id, utc_now())
+        return web.json_response(res, status=200)
+
+    async def admin_outbox_retry(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        delivery_id = request.match_info["delivery_id"]
+        res = await asyncio.to_thread(pstore.retry_outbox_event, delivery_id, utc_now())
+        if res is None:
+            return web.json_response({"error": "not_found"}, status=404)
+        return web.json_response({"ok": True, **res}, status=200)
+
+    async def admin_logs_history(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        if log_handler is None:
+            return web.json_response({"logs": []})
+        try:
+            limit = int(request.query.get("limit", "300"))
+        except ValueError:
+            limit = 300
+        level = request.query.get("level", "")
+        search = request.query.get("search", "")
+        return web.json_response({"logs": log_handler.history(limit=limit, level=level, search=search)})
+
+    async def admin_logs_stream(request: web.Request) -> web.StreamResponse:
+        _require_admin_token(request, config)
+        level = request.query.get("level", "")
+        search = request.query.get("search", "")
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(request)
+        if log_handler is None:
+            await resp.write(b": log handler unavailable\n\n")
+            return resp
+        sub = log_handler.subscribe()
+        try:
+            await resp.write(b": connected\n\n")
+            _, queue = sub
+            while True:
+                try:
+                    entry = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    if log_handler.matches(entry, level=level, search=search):
+                        data = json.dumps(entry, ensure_ascii=False)
+                        await resp.write(f"data: {data}\n\n".encode("utf-8"))
+                except asyncio.TimeoutError:
+                    await resp.write(b": keepalive\n\n")
+        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
+            pass
+        finally:
+            log_handler.unsubscribe(sub)
+        return resp
+
+    async def admin_node_logs(request: web.Request) -> web.Response:
+        _require_admin_token(request, config)
+        node_id = request.match_info["node_id"]
+        ncfg = config.node(node_id)
+        if ncfg is None:
+            return web.json_response({"error": "not_found", "detail": f"Unknown node {node_id!r}"}, status=404)
+        service = str(request.query.get("service") or "headroom-node").strip()
+        try:
+            lines = max(1, min(1000, int(request.query.get("lines", "200"))))
+        except ValueError:
+            lines = 200
+        try:
+            res = await controller.nodes.fetch_logs(ncfg, service=service, lines=lines)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": "node_unreachable", "detail": str(exc)}, status=502)
+        return web.json_response(res["data"], status=res["status_code"])
+
+    app.router.add_get("/v1/admin/overview", admin_overview)
+    app.router.add_get("/v1/admin/policy", admin_get_policy)
+    app.router.add_put("/v1/admin/policy", admin_put_policy)
+    app.router.add_post("/v1/admin/nodes/{node_id}/start", admin_node_start)
+    app.router.add_post("/v1/admin/nodes/{node_id}/drain", admin_node_drain)
+    app.router.add_post("/v1/admin/nodes/{node_id}/stop", admin_node_stop)
+    app.router.add_post("/v1/admin/nodes/{node_id}/qualify", admin_node_qualify)
+    app.router.add_post("/v1/admin/leases/{lease_id}/release", admin_lease_release)
+    app.router.add_post("/v1/admin/outbox/{delivery_id}/retry", admin_outbox_retry)
+    app.router.add_get("/v1/admin/logs", admin_logs_history)
+    app.router.add_get("/v1/admin/logs/stream", admin_logs_stream)
+    app.router.add_get("/v1/admin/nodes/{node_id}/logs", admin_node_logs)
 
     app.router.add_get("/v1/health", v1_health)
     app.router.add_post("/v1/calls/outbound", outbound_call)

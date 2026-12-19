@@ -1203,3 +1203,185 @@ class PlatformStore:
                 )
             )
             return [_decode_call(r) for r in rows if r]  # type: ignore[arg-type]
+
+    def list_recent_calls(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Return all live calls first plus the latest `limit` terminal calls (compact payload)."""
+        clamped = max(1, min(200, int(limit or 50)))
+        with self.state._mutex:
+            live_rows = _fetch_dicts(
+                self.state._driver.execute(
+                    self._q(
+                        """
+                        SELECT call_id, app_id, tenant_id, external_call_id, direction, status,
+                               from_number, to_number, node_id, lease_id, routing_slot, room_name,
+                               ist_date, language, outcome, failure_reason, extracted_data_json,
+                               turns_json, recording_ref, duration_seconds, avg_latency_ms,
+                               interrupted_turns, false_interrupts, answered_at, ended_at,
+                               created_at, updated_at
+                        FROM headroom_calls
+                        WHERE status IN ('queued', 'dialing', 'ringing', 'live')
+                        ORDER BY created_at DESC
+                        """
+                    )
+                )
+            )
+            done_rows = _fetch_dicts(
+                self.state._driver.execute(
+                    self._q(
+                        """
+                        SELECT call_id, app_id, tenant_id, external_call_id, direction, status,
+                               from_number, to_number, node_id, lease_id, routing_slot, room_name,
+                               ist_date, language, outcome, failure_reason, extracted_data_json,
+                               turns_json, recording_ref, duration_seconds, avg_latency_ms,
+                               interrupted_turns, false_interrupts, answered_at, ended_at,
+                               created_at, updated_at
+                        FROM headroom_calls
+                        WHERE status NOT IN ('queued', 'dialing', 'ringing', 'live')
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                        """
+                    ),
+                    (clamped,),
+                )
+            )
+            call_ids = [str(r["call_id"]) for r in (*live_rows, *done_rows)]
+            usage_by_call: dict[str, dict[str, Any]] = {}
+            if call_ids:
+                ph = ", ".join(["?"] * len(call_ids))
+                u_rows = _fetch_dicts(
+                    self.state._driver.execute(
+                        self._q(
+                            f"""
+                            SELECT call_id, model, stt_audio_seconds, llm_input_tokens,
+                                   llm_cached_tokens, llm_output_tokens, tts_characters,
+                                   sip_minutes_billed, estimated_cost_inr, metrics_json
+                            FROM headroom_usage_ledger
+                            WHERE kind = 'voice_call' AND call_id IN ({ph})
+                            """
+                        ),
+                        tuple(call_ids),
+                    )
+                )
+                for ur in u_rows:
+                    cid = str(ur["call_id"])
+                    usage_by_call[cid] = {
+                        "model": ur.get("model") or "",
+                        "stt_audio_seconds": float(ur.get("stt_audio_seconds") or 0.0),
+                        "llm_input_tokens": int(ur.get("llm_input_tokens") or 0),
+                        "llm_cached_tokens": int(ur.get("llm_cached_tokens") or 0),
+                        "llm_output_tokens": int(ur.get("llm_output_tokens") or 0),
+                        "tts_characters": int(ur.get("tts_characters") or 0),
+                        "sip_minutes_billed": float(ur.get("sip_minutes_billed") or 0.0),
+                        "estimated_cost_inr": float(ur.get("estimated_cost_inr") or 0.0),
+                        "metrics": _parse_json(ur.get("metrics_json"), {}),
+                    }
+        out: list[dict[str, Any]] = []
+        for r in (*live_rows, *done_rows):
+            cid = str(r["call_id"])
+            out.append(
+                {
+                    "call_id": cid,
+                    "app_id": str(r["app_id"]),
+                    "tenant_id": str(r["tenant_id"]),
+                    "external_call_id": str(r["external_call_id"]),
+                    "direction": str(r["direction"]),
+                    "status": str(r["status"]),
+                    "from_number": str(r["from_number"]),
+                    "to_number": str(r["to_number"]),
+                    "node_id": r.get("node_id"),
+                    "lease_id": r.get("lease_id"),
+                    "routing_slot": r.get("routing_slot"),
+                    "room_name": r.get("room_name"),
+                    "ist_date": str(r["ist_date"]),
+                    "language": str(r.get("language") or "English"),
+                    "outcome": str(r.get("outcome") or ""),
+                    "failure_reason": str(r.get("failure_reason") or ""),
+                    "extracted_data": _parse_json(r.get("extracted_data_json"), {}),
+                    "turns": _parse_json(r.get("turns_json"), []),
+                    "has_recording": bool(r.get("recording_ref")),
+                    "duration_seconds": int(r.get("duration_seconds") or 0),
+                    "avg_latency_ms": float(r["avg_latency_ms"]) if r.get("avg_latency_ms") is not None else None,
+                    "interrupted_turns": int(r.get("interrupted_turns") or 0),
+                    "false_interrupts": int(r.get("false_interrupts") or 0),
+                    "answered_at": r.get("answered_at"),
+                    "ended_at": r.get("ended_at"),
+                    "created_at": str(r.get("created_at") or ""),
+                    "usage": usage_by_call.get(cid),
+                }
+            )
+        return out
+
+    def list_numbers_with_daily_counts(self, ist_date: str | None = None) -> list[dict[str, Any]]:
+        day = ist_date or ist_date_str()
+        with self.state._mutex:
+            nums = _fetch_dicts(
+                self.state._driver.execute(self._q("SELECT * FROM headroom_numbers ORDER BY e164"))
+            )
+            counts = _fetch_dicts(
+                self.state._driver.execute(
+                    self._q(
+                        """
+                        SELECT from_number, COUNT(*) AS cnt
+                        FROM headroom_calls
+                        WHERE ist_date = ? AND direction = 'outbound' AND status != 'rejected'
+                        GROUP BY from_number
+                        """
+                    ),
+                    (day,),
+                )
+            )
+            cmap = {str(r["from_number"]): int(r["cnt"] or 0) for r in counts}
+            for n in nums:
+                n["active"] = bool(n["active"])
+                n["calls_today"] = cmap.get(str(n["e164"]), 0)
+                n["ist_date"] = day
+            return nums
+
+    def list_outbox_attention(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        clamped = max(1, min(200, int(limit or 50)))
+        with self.state._mutex:
+            rows = _fetch_dicts(
+                self.state._driver.execute(
+                    self._q(
+                        """
+                        SELECT id, app_id, call_id, event_type, target_url, status,
+                               attempts, max_attempts, next_attempt_at, last_http_status,
+                               last_error, created_at, delivered_at
+                        FROM headroom_webhook_outbox
+                        WHERE status IN ('pending', 'dead')
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                        """
+                    ),
+                    (clamped,),
+                )
+            )
+            return rows
+
+    def retry_outbox_event(self, delivery_id: str, now: datetime | None = None) -> dict[str, Any] | None:
+        now_s = iso_utc(now or utc_now()) or ""
+        with self.state._transaction() as conn:
+            row = _fetch_one(
+                conn.execute(
+                    self._q(
+                        """
+                        SELECT id, status, attempts FROM headroom_webhook_outbox WHERE id = ?
+                        """
+                    ),
+                    (delivery_id,),
+                )
+            )
+            if row is None:
+                return None
+            new_attempts = 0 if str(row["status"]) == "dead" else int(row.get("attempts") or 0)
+            conn.execute(
+                self._q(
+                    """
+                    UPDATE headroom_webhook_outbox
+                    SET status = 'pending', attempts = ?, next_attempt_at = ?
+                    WHERE id = ?
+                    """
+                ),
+                (new_attempts, now_s, delivery_id),
+            )
+            return {"id": delivery_id, "status": "pending", "attempts": new_attempts, "next_attempt_at": now_s}

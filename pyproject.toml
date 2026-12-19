@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "headroom"
-version = "0.2.3"
+version = "0.2.4"
 description = "Unified private voice fleet, telephony dispatch, Blueprint v2 runtime, and AI control platform"
 readme = "README.md"
 license = { text = "Proprietary" }

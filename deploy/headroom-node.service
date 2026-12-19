@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=headroom
 Group=headroom
+SupplementaryGroups=systemd-journal
 WorkingDirectory=/opt/headroom-voice/current
 EnvironmentFile=/etc/headroom/voice.env
 ExecStart=/opt/headroom-voice/current/.venv/bin/headroom node --host 0.0.0.0 --port 5097

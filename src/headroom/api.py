@@ -387,5 +387,7 @@ def create_app(
             recordings=platform_services["recordings"],
             ai_service=platform_services["ai_service"],
             runtime_state=runtime_state,
+            policy_manager=platform_services.get("policy_manager"),
+            log_handler=platform_services.get("log_handler"),
         )
     return app

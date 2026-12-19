@@ -19,6 +19,7 @@ from .controller import FleetController
 from .leases import HeadroomError, NoCapacityError, utc_now
 from .pacing import GlobalPacer
 from .platform_store import PlatformStore, TERMINAL_CALL_STATUSES
+from .policy import RuntimePolicyManager
 from .recordings import RecordingStore
 from .security import in_trai_window, ist_date_str, normalize_e164, validate_outbound_url
 from .telephony_vobiz import xml_dial_routing_slot, xml_speak_and_hangup
@@ -39,6 +40,8 @@ class CallOrchestrator:
         pacer: GlobalPacer,
         webhooks: WebhookDispatcher,
         recordings: RecordingStore,
+        *,
+        policy_manager: RuntimePolicyManager | None = None,
     ) -> None:
         self.config = config
         self.pstore = platform_store
@@ -47,6 +50,7 @@ class CallOrchestrator:
         self.pacer = pacer
         self.webhooks = webhooks
         self.recordings = recordings
+        self.policy_manager = policy_manager
 
     def _validate_app_urls(
         self,
@@ -98,7 +102,27 @@ class CallOrchestrator:
         override_on = os.getenv(self.config.telephony.trai_override_env, "").strip().lower() in ("1", "true", "yes")
         now = utc_now()
         if enforce_trai and not override_on:
-            if not in_trai_window(
+            if self.policy_manager is not None:
+                pstate = self.policy_manager.evaluate(now)
+                if not pstate.outbound_allowed:
+                    code = pstate.outbound_block_reason or "trai_window_closed"
+                    if code == "holiday_shutdown":
+                        msg = (
+                            f"Outbound calling blocked for full shutdown"
+                            + (f" ({pstate.active_holiday_name})" if pstate.active_holiday_name else "")
+                        )
+                    elif code == "holiday_off_hours":
+                        msg = (
+                            f"Outbound calling blocked for holiday/day-off"
+                            + (f" ({pstate.active_holiday_name})" if pstate.active_holiday_name else "")
+                        )
+                    else:
+                        msg = f"Outbound calling blocked outside {pstate.schedule_label}"
+                    err = HeadroomError(msg)
+                    err.status_code = 422
+                    err.code = code
+                    raise err
+            elif not in_trai_window(
                 now,
                 start_hhmm=self.config.platform.trai_window_start,
                 end_hhmm=self.config.platform.trai_window_end,
@@ -158,6 +182,11 @@ class CallOrchestrator:
         active_ttl = min(self.config.scaling.max_lease_lifetime_seconds, max_duration + 180)
         node_order = tuple(n.id for n in self.config.nodes)
 
+        reserved_slots = (
+            self.policy_manager.current.scaling.reserved_inbound_slots
+            if self.policy_manager is not None
+            else self.config.scaling.reserved_inbound_slots
+        )
         outcome = await asyncio.to_thread(
             self.store.acquire_lease,
             node_order=node_order,
@@ -167,7 +196,7 @@ class CallOrchestrator:
             active_ttl_seconds=active_ttl,
             provisional=True,
             provisional_ttl_seconds=self.config.scaling.default_provisional_ttl_seconds,
-            reserved_inbound_slots=self.config.scaling.reserved_inbound_slots,
+            reserved_inbound_slots=reserved_slots,
             retry_after_seconds=self.config.scaling.retry_after_seconds,
             preferred_node_id=None,
             now=now,

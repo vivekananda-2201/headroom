@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import shutil
 import ssl
 from typing import Any
 import uuid
@@ -30,6 +31,85 @@ _SIP_CODE_STATUS = {
 _NON_RETRYABLE_TWIRP = frozenset(
     {"failed_precondition", "invalid_argument", "not_found", "permission_denied", "unauthenticated"}
 )
+_ALLOWED_LOG_SERVICES = frozenset({"headroom-node", "headroom-voice", "livekit-sip"})
+
+
+def _read_proc_cpu_times() -> tuple[int, int] | None:
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as fh:
+            first = fh.readline().split()
+        if len(first) < 5 or first[0] != "cpu":
+            return None
+        nums = [int(v) for v in first[1:]]
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        total = sum(nums)
+        return total, idle
+    except Exception:
+        return None
+
+
+def _read_meminfo_mb() -> tuple[int | None, int | None]:
+    try:
+        vals: dict[str, int] = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in ("MemTotal:", "MemAvailable:"):
+                    vals[parts[0]] = int(parts[1])
+        total_kb = vals.get("MemTotal:")
+        avail_kb = vals.get("MemAvailable:")
+        if total_kb is None or avail_kb is None:
+            return None, None
+        total_mb = total_kb // 1024
+        used_mb = max(0, (total_kb - avail_kb) // 1024)
+        return used_mb, total_mb
+    except Exception:
+        return None, None
+
+
+class _HostTelemetry:
+    """Zero-dependency non-blocking host telemetry sampler using Linux /proc + stdlib."""
+
+    def __init__(self) -> None:
+        self._last_cpu = _read_proc_cpu_times()
+
+    def sample(self) -> dict[str, float | int | None]:
+        cpu_pct: float | None = None
+        cur = _read_proc_cpu_times()
+        if cur is not None:
+            if self._last_cpu is not None:
+                dt = cur[0] - self._last_cpu[0]
+                di = cur[1] - self._last_cpu[1]
+                if dt > 0:
+                    cpu_pct = round(max(0.0, min(100.0, (1.0 - (di / dt)) * 100.0)), 1)
+            self._last_cpu = cur
+        ram_used_mb, ram_total_mb = _read_meminfo_mb()
+        try:
+            disk_free_gb: float | None = round(shutil.disk_usage("/").free / (1024 ** 3), 2)
+        except Exception:
+            disk_free_gb = None
+        try:
+            load_1m: float | None = round(os.getloadavg()[0], 2)
+        except Exception:
+            load_1m = None
+        return {
+            "cpu_percent": cpu_pct,
+            "ram_used_mb": ram_used_mb,
+            "ram_total_mb": ram_total_mb,
+            "disk_free_gb": disk_free_gb,
+            "load_1m": load_1m,
+        }
+
+
+def build_log_command(service: str, lines: int) -> list[str]:
+    """Build strict allowlisted argv list for service logs (never uses shell=True)."""
+    svc = str(service or "").strip()
+    if svc not in _ALLOWED_LOG_SERVICES:
+        raise ValueError(f"Unsupported log service: {svc!r}")
+    count = max(1, min(1000, int(lines or 200)))
+    if svc == "livekit-sip":
+        return ["docker", "logs", "--tail", str(count), "livekit-sip"]
+    return ["journalctl", "-u", svc, "-n", str(count), "--no-pager", "-o", "short-iso"]
 
 
 async def _fetch_gce_external_ip(client: httpx.AsyncClient) -> str:
@@ -83,6 +163,7 @@ class HeadroomNodeService:
         self.jobs: dict[str, dict[str, Any]] = {}
         self.call_rooms: dict[str, tuple[str, str]] = {}  # call_id -> (room_name, participant_identity)
         self.sip_public_ip = ""
+        self._telemetry = _HostTelemetry()
         self._lk = lk_api
         self._http = http_client
 
@@ -147,6 +228,7 @@ class HeadroomNodeService:
         if not self.sip_public_ip and self._http is not None:
             self.sip_public_ip = await _fetch_gce_external_ip(self._http)
         active = self.active_calls_count()
+        metrics = self._telemetry.sample()
         return web.json_response(
             {
                 "usable": usable,
@@ -159,6 +241,68 @@ class HeadroomNodeService:
                 "active_calls": active,
                 "tasks": active,
                 "sip_public_ip": self.sip_public_ip,
+                **metrics,
+            }
+        )
+
+    async def handle_logs(self, request: web.Request) -> web.Response:
+        self._check_auth(request)
+        service = str(request.query.get("service") or "headroom-node").strip()
+        raw_lines = request.query.get("lines", "200")
+        try:
+            lines = max(1, min(1000, int(raw_lines)))
+        except ValueError:
+            return web.json_response({"error": "invalid_lines", "detail": "lines must be an integer"}, status=400)
+        try:
+            cmd = build_log_command(service, lines)
+        except ValueError as exc:
+            return web.json_response({"error": "invalid_service", "detail": str(exc)}, status=400)
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return web.json_response(
+                    {"error": "log_timeout", "detail": f"Timed out reading logs for {service}"},
+                    status=504,
+                )
+        except FileNotFoundError:
+            return web.json_response(
+                {"error": "log_unavailable", "detail": f"Log reader binary unavailable for {service}"},
+                status=503,
+            )
+
+        out_text = stdout_b.decode("utf-8", errors="replace")
+        err_text = stderr_b.decode("utf-8", errors="replace")
+        if proc.returncode != 0:
+            low_err = err_text.lower()
+            if "permission denied" in low_err or "insufficient permissions" in low_err or "no journal files were opened" in low_err:
+                detail = (
+                    "livekit-sip uses Docker json-file logs and headroom-node runs without root/docker group access. "
+                    "Switch livekit-sip log driver to journald during maintenance to enable viewing here."
+                    if service == "livekit-sip"
+                    else f"Insufficient permissions to read {service} journal logs."
+                )
+                return web.json_response({"ok": False, "error": "permission_denied", "service": service, "detail": detail}, status=403)
+            return web.json_response(
+                {"ok": False, "error": "log_error", "service": service, "detail": (err_text or out_text).strip()[:400]},
+                status=502,
+            )
+
+        combined = (out_text + ("\n" + err_text if err_text and service == "livekit-sip" else "")).splitlines()
+        return web.json_response(
+            {
+                "ok": True,
+                "service": service,
+                "lines": combined[-lines:],
+                "truncated": len(combined) > lines,
             }
         )
 
@@ -306,6 +450,7 @@ def create_node_app(service: HeadroomNodeService) -> web.Application:
     app.on_startup.append(_on_startup)
     app.on_cleanup.append(_on_cleanup)
     app.router.add_get("/internal/v1/ready", service.handle_ready)
+    app.router.add_get("/internal/v1/logs", service.handle_logs)
     app.router.add_post("/internal/v1/drain", service.handle_drain)
     app.router.add_post("/internal/v1/jobs", service.handle_dispatch_job)
     app.router.add_get("/internal/v1/jobs/{attempt}", service.handle_job_status)

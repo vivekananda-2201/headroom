@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local Control Center UI
+ui/node_modules/
+ui/dist/
+ui/.env.local
+ui/.env.*.local

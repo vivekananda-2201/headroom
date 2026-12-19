@@ -196,3 +196,18 @@ class NodeClient:
         )
         resp.raise_for_status()
         return dict(resp.json())
+
+    async def fetch_logs(self, node: NodeConfig, *, service: str, lines: int = 200) -> dict[str, Any]:
+        """Fetch bounded logs from unified_node_port (5097) when configured, else node.port (Guard 2)."""
+        use_unified = node.unified_node_port is not None
+        client = self._unified_client_for(node) if use_unified else self._client_for(node)
+        base_url = node.unified_url if use_unified else node.url
+        resp = await client.request(
+            "GET",
+            f"{base_url}/internal/v1/logs",
+            params={"service": service, "lines": str(max(1, min(1000, int(lines or 200))))},
+            headers=self._headers_for(node, unified=use_unified),
+            timeout=8.0,
+        )
+        data = resp.json() if resp.content else {}
+        return {"status_code": resp.status_code, "data": dict(data) if isinstance(data, dict) else {}}

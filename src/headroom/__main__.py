@@ -19,8 +19,10 @@ from .api import create_app
 from .calls import CallOrchestrator
 from .config import Config
 from .controller import FleetController
+from .log_stream import LogRingBufferHandler
 from .pacing import GlobalPacer
 from .platform_store import PlatformStore
+from .policy import RuntimePolicyManager
 from .recordings import RecordingStore
 from .security import generate_app_credentials, normalize_e164
 from .store import create_store
@@ -52,7 +54,13 @@ async def serve(config: Config) -> None:
         raise RuntimeError("Another headroom orchestrator instance holds the leader lock")
 
     runtime_state: dict[str, Any] = {"running": False, "is_leader": True, "in_service": False, "ready_nodes": 0}
-    controller = FleetController(config, store)
+    log_handler = LogRingBufferHandler()
+    log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.getLogger().addHandler(log_handler)
+
+    policy_manager = RuntimePolicyManager(config, store)
+    await asyncio.to_thread(policy_manager.refresh)
+    controller = FleetController(config, store, policy_manager=policy_manager)
 
     platform_services: dict[str, Any] | None = None
     webhooks: WebhookDispatcher | None = None
@@ -61,9 +69,10 @@ async def serve(config: Config) -> None:
     if config.platform.enabled:
         pstore = PlatformStore(store)
         pacer = GlobalPacer(
-            max_cps=config.telephony.vobiz_max_cps,
-            max_concurrent=config.telephony.vobiz_max_concurrent_calls,
+            max_cps=policy_manager.current.pacing.vobiz_max_cps,
+            max_concurrent=policy_manager.current.pacing.vobiz_max_concurrent_calls,
         )
+        policy_manager.attach_pacer(pacer)
         webhooks = WebhookDispatcher(
             pstore,
             webhook_timeout_seconds=config.platform.webhook_timeout_seconds,
@@ -71,13 +80,17 @@ async def serve(config: Config) -> None:
         )
         recordings = RecordingStore(config.platform)
         ai_service = AiService(config.ai, config.pricing, pstore)
-        calls = CallOrchestrator(config, pstore, controller, pacer, webhooks, recordings)
+        calls = CallOrchestrator(
+            config, pstore, controller, pacer, webhooks, recordings, policy_manager=policy_manager
+        )
         platform_services = {
             "pstore": pstore,
             "calls": calls,
             "webhooks": webhooks,
             "recordings": recordings,
             "ai_service": ai_service,
+            "policy_manager": policy_manager,
+            "log_handler": log_handler,
         }
 
     app = create_app(config, store, controller, runtime_state, platform_services=platform_services)
@@ -111,6 +124,7 @@ async def serve(config: Config) -> None:
             await ai_service.close()
         await controller.nodes.close()
         await runner.cleanup()
+        logging.getLogger().removeHandler(log_handler)
         await asyncio.to_thread(store.close)
 
 
