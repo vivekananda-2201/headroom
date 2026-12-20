@@ -275,9 +275,12 @@ def normalize_blueprint(
 
     orch_src = dict(src.get("orchestration") or {})
     stages = [dict(s) for s in (orch_src.get("stages") or []) if isinstance(s, dict)]
+    raw_pv = orch_src.get("prompt_variables")
+    # Legacy Collection snapshots declare prompt_variables as a list of token names; runtime values arrive in `variables`.
+    prompt_variables = dict(raw_pv) if isinstance(raw_pv, dict) else {}
     orchestration = {
         "global_system_prompt": str(orch_src.get("global_system_prompt") or "").strip(),
-        "prompt_variables": dict(orch_src.get("prompt_variables") or {}),
+        "prompt_variables": prompt_variables,
         "anti_premature_hangup": bool(orch_src.get("anti_premature_hangup", True)),
         "min_pitch_turns": int(orch_src.get("min_pitch_turns", 1) or 0),
         "single_turn_state_tools": bool(orch_src.get("single_turn_state_tools", True)),

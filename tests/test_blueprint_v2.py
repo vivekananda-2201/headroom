@@ -117,3 +117,23 @@ def test_claim_guards_handle_bool_str_list_and_outcomes_requires_tool() -> None:
     prompt = compile_system_prompt(bp, {"company_name": "Acme"})
     assert "Outcome QUALIFIED_ENQUIRY requires one of these tools to succeed first: register_enquiry" in prompt
     assert "Outcome COMPLAINT_LOGGED requires one of these tools to succeed first: single_str" in prompt
+
+
+def test_normalize_blueprint_handles_legacy_list_prompt_variables() -> None:
+    raw = {
+        "schema_version": 2,
+        "direction": "outbound",
+        "identity": {"agent_name": "Ria", "spoken_company_name": "Acme"},
+        "orchestration": {
+            "global_system_prompt": "Hi {customer_name}",
+            "prompt_variables": ["company", "agent_name", "customer_name", "phone"],
+            "stages": [],
+        },
+        "metadata": {"has_csv_schema": True},
+    }
+    bp = normalize_blueprint(raw)
+    assert bp["orchestration"]["prompt_variables"] == {}
+    assert validate_blueprint(bp) == []
+    prompt = compile_system_prompt(bp, {"customer_name": "Ravi"})
+    assert "Hi Ravi" in prompt
+    assert "Acme" in prompt
