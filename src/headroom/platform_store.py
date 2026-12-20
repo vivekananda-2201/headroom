@@ -48,6 +48,11 @@ def _decode_app(row: dict[str, Any] | None) -> dict[str, Any] | None:
         "max_concurrent_calls": int(row.get("max_concurrent_calls") or 3),
         "trai_enforce": bool(row.get("trai_enforce", 1)),
         "active": bool(row.get("active", 1)),
+        "max_call_seconds": int(row["max_call_seconds"]) if row.get("max_call_seconds") is not None else None,
+        "allowed_directions": str(row.get("allowed_directions") or "both"),
+        "monthly_budget_inr": float(row["monthly_budget_inr"]) if row.get("monthly_budget_inr") is not None else None,
+        "budget_mode": str(row.get("budget_mode") or "warn"),
+        "default_llm_model": str(row.get("default_llm_model") or ""),
         "created_at": str(row.get("created_at") or ""),
         "updated_at": str(row.get("updated_at") or ""),
     }
@@ -297,9 +302,10 @@ class PlatformStore:
         *,
         app_id: str,
         preferred_e164: str | None,
+        strategy: str = "least_used",
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
-        """Select eligible active outbound caller ID below IST daily_limit, balancing active & daily counts."""
+        """Select eligible active outbound caller ID below IST daily_limit (respecting counter resets)."""
         day_ist = ist_date_str(now)
         with self.state._mutex:
             if preferred_e164:
@@ -347,17 +353,35 @@ class PlatformStore:
                     (day_ist,),
                 )
             )
+            reset_rows = _fetch_dicts(
+                self.state._driver.execute(
+                    self._q(
+                        """
+                        SELECT e164, COALESCE(MAX(reset_offset), 0) AS reset_offset
+                        FROM headroom_daily_counter_resets
+                        WHERE ist_date = ?
+                        GROUP BY e164
+                        """
+                    ),
+                    (day_ist,),
+                )
+            )
+            resets = {str(r["e164"]): int(r["reset_offset"] or 0) for r in reset_rows}
             stats = {str(r["from_number"]): (int(r["active_now"] or 0), int(r["calls_today"] or 0)) for r in counts_rows}
             eligible = []
             for row in nums:
                 e164 = str(row["e164"])
-                active_now, calls_today = stats.get(e164, (0, 0))
-                if calls_today < int(row["daily_limit"]):
-                    eligible.append((active_now, calls_today, e164, row))
+                active_now, raw_today = stats.get(e164, (0, 0))
+                eff_today = max(0, raw_today - resets.get(e164, 0))
+                if eff_today < int(row["daily_limit"]):
+                    eligible.append((active_now, eff_today, raw_today, e164, row))
             if not eligible:
                 return None
-            eligible.sort(key=lambda item: (item[0], item[1], item[2]))
-            chosen = eligible[0][3]
+            if strategy == "round_robin":
+                eligible.sort(key=lambda item: (item[2], item[0], item[3]))
+            else:
+                eligible.sort(key=lambda item: (item[0], item[1], item[3]))
+            chosen = eligible[0][4]
             chosen["active"] = bool(chosen["active"])
             chosen["calls_today_ist"] = eligible[0][1]
             return chosen
@@ -1330,10 +1354,28 @@ class PlatformStore:
                     (day,),
                 )
             )
+            resets_rows = _fetch_dicts(
+                self.state._driver.execute(
+                    self._q(
+                        """
+                        SELECT e164, COALESCE(MAX(reset_offset), 0) AS reset_offset
+                        FROM headroom_daily_counter_resets
+                        WHERE ist_date = ?
+                        GROUP BY e164
+                        """
+                    ),
+                    (day,),
+                )
+            )
             cmap = {str(r["from_number"]): int(r["cnt"] or 0) for r in counts}
+            rmap = {str(r["e164"]): int(r["reset_offset"] or 0) for r in resets_rows}
             for n in nums:
+                raw_cnt = cmap.get(str(n["e164"]), 0)
+                offset = rmap.get(str(n["e164"]), 0)
                 n["active"] = bool(n["active"])
-                n["calls_today"] = cmap.get(str(n["e164"]), 0)
+                n["raw_calls_today"] = raw_cnt
+                n["reset_offset"] = offset
+                n["calls_today"] = max(0, raw_cnt - offset)
                 n["ist_date"] = day
             return nums
 
@@ -1385,3 +1427,618 @@ class PlatformStore:
                 (new_attempts, now_s, delivery_id),
             )
             return {"id": delivery_id, "status": "pending", "attempts": new_attempts, "next_attempt_at": now_s}
+
+    # ---------------- v0.3.0 Full Control Center Persistence ----------------
+
+    def update_app(
+        self,
+        app_id: str,
+        fields: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Update non-secret mutable app fields cleanly."""
+        allowed_map = {
+            "name": lambda v: str(v).strip(),
+            "allowed_webhook_hosts": lambda v: json.dumps(list(v)),
+            "default_complete_url": lambda v: str(v or "").strip(),
+            "rate_limit_cps": lambda v: float(v),
+            "max_concurrent_calls": lambda v: int(v),
+            "trai_enforce": lambda v: 1 if bool(v) else 0,
+            "active": lambda v: 1 if bool(v) else 0,
+            "max_call_seconds": lambda v: int(v) if v not in (None, "") else None,
+            "allowed_directions": lambda v: str(v or "both").strip().lower(),
+            "monthly_budget_inr": lambda v: float(v) if v not in (None, "") else None,
+            "budget_mode": lambda v: str(v or "warn").strip().lower(),
+            "default_llm_model": lambda v: str(v or "").strip(),
+        }
+        sets: list[str] = []
+        params: list[Any] = []
+        for k, conv in allowed_map.items():
+            if k in fields:
+                sets.append(f"{k} = ?")
+                params.append(conv(fields[k]))
+        if not sets:
+            app = self.get_app(app_id)
+            return _public_app_dict(app) if app else None
+        now_s = iso_utc(now or utc_now()) or ""
+        sets.append("updated_at = ?")
+        params.extend([now_s, app_id])
+        with self.state._transaction() as conn:
+            conn.execute(self._q(f"UPDATE headroom_apps SET {', '.join(sets)} WHERE app_id = ?"), tuple(params))
+            row = _fetch_one(conn.execute(self._q("SELECT * FROM headroom_apps WHERE app_id = ?"), (app_id,)))
+        decoded = _decode_app(row)
+        return _public_app_dict(decoded) if decoded is not None else None
+
+    def rotate_app_key(
+        self,
+        app_id: str,
+        *,
+        api_key_prefix: str,
+        api_key_hash: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_s = iso_utc(now or utc_now()) or ""
+        with self.state._transaction() as conn:
+            cur = conn.execute(
+                self._q(
+                    """
+                    UPDATE headroom_apps
+                    SET api_key_prefix = ?, api_key_hash = ?, updated_at = ?
+                    WHERE app_id = ?
+                    """
+                ),
+                (api_key_prefix, api_key_hash, now_s, app_id),
+            )
+            if int(getattr(cur, "rowcount", 0) or 0) == 0:
+                return None
+            row = _fetch_one(conn.execute(self._q("SELECT * FROM headroom_apps WHERE app_id = ?"), (app_id,)))
+        decoded = _decode_app(row)
+        return _public_app_dict(decoded) if decoded is not None else None
+
+    def rotate_app_webhook_secret(
+        self,
+        app_id: str,
+        *,
+        webhook_secret: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_s = iso_utc(now or utc_now()) or ""
+        with self.state._transaction() as conn:
+            cur = conn.execute(
+                self._q("UPDATE headroom_apps SET webhook_secret = ?, updated_at = ? WHERE app_id = ?"),
+                (webhook_secret, now_s, app_id),
+            )
+            if int(getattr(cur, "rowcount", 0) or 0) == 0:
+                return None
+            row = _fetch_one(conn.execute(self._q("SELECT * FROM headroom_apps WHERE app_id = ?"), (app_id,)))
+        decoded = _decode_app(row)
+        return _public_app_dict(decoded) if decoded is not None else None
+
+    def reset_number_daily_count(
+        self,
+        e164: str,
+        *,
+        actor: str,
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        cur_now = now or utc_now()
+        day_ist = ist_date_str(cur_now)
+        now_s = iso_utc(cur_now) or ""
+        rid = f"rst_{uuid.uuid4().hex[:12]}"
+        with self.state._transaction() as conn:
+            row = _fetch_one(
+                conn.execute(
+                    self._q(
+                        """
+                        SELECT COUNT(*) AS cnt
+                        FROM headroom_calls
+                        WHERE from_number = ? AND ist_date = ? AND direction = 'outbound' AND status != 'rejected'
+                        """
+                    ),
+                    (e164, day_ist),
+                )
+            )
+            raw_cnt = int((row or {}).get("cnt") or 0)
+            conn.execute(
+                self._q(
+                    """
+                    INSERT INTO headroom_daily_counter_resets (id, e164, ist_date, reset_offset, reason, actor, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """
+                ),
+                (rid, e164, day_ist, raw_cnt, reason[:200], actor[:64], now_s),
+            )
+        return {"id": rid, "e164": e164, "ist_date": day_ist, "reset_offset": raw_cnt, "calls_today": 0}
+
+    def release_routing_slot(self, slot_number: str, now: datetime | None = None) -> dict[str, Any] | None:
+        now_s = iso_utc(now or utc_now()) or ""
+        with self.state._transaction() as conn:
+            existing = _fetch_one(
+                conn.execute(self._q("SELECT * FROM headroom_routing_slots WHERE slot_number = ?"), (slot_number,))
+            )
+            if existing is None:
+                return None
+            conn.execute(
+                self._q(
+                    """
+                    UPDATE headroom_routing_slots
+                    SET state = 'free', call_id = NULL, lease_id = NULL, node_id = NULL,
+                        reserved_at = NULL, expires_at = NULL, claimed_at = NULL, released_at = ?
+                    WHERE slot_number = ?
+                    """
+                ),
+                (now_s, slot_number),
+            )
+            updated = _fetch_one(
+                conn.execute(self._q("SELECT * FROM headroom_routing_slots WHERE slot_number = ?"), (slot_number,))
+            )
+        return updated or {"slot_number": slot_number, "state": "free"}
+
+    def resize_routing_slots(
+        self,
+        *,
+        start: int,
+        count: int,
+        now: datetime | None = None,
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Atomically expand/shrink routing slot pool; raises ValueError if removing a non-free slot."""
+        from .migrations import routing_slot_numbers
+
+        now_s = iso_utc(now or utc_now()) or ""
+        desired = set(routing_slot_numbers(start, count))
+        with self.state._transaction() as conn:
+            current_rows = _fetch_dicts(
+                conn.execute("SELECT slot_number, state FROM headroom_routing_slots ORDER BY slot_number")
+            )
+            current = {str(r["slot_number"]): str(r["state"]) for r in current_rows}
+            to_remove = sorted(set(current.keys()) - desired)
+            busy = [s for s in to_remove if current[s] != "free"]
+            if busy:
+                raise ValueError(f"Cannot shrink routing slot pool while slots are in use: {', '.join(busy[:10])}")
+            to_add = sorted(desired - set(current.keys()))
+            for slot in to_add:
+                conn.execute(
+                    self._q(
+                        """
+                        INSERT INTO headroom_routing_slots (slot_number, state, released_at)
+                        VALUES (?, 'free', ?)
+                        ON CONFLICT (slot_number) DO NOTHING
+                        """
+                    ),
+                    (slot, now_s),
+                )
+            for slot in to_remove:
+                conn.execute(self._q("DELETE FROM headroom_routing_slots WHERE slot_number = ?"), (slot,))
+        self.state.set_kv("routing_slot_range", {"start": int(start), "count": int(count)}, now or utc_now())
+        return sorted(desired), to_add, to_remove
+
+    # ---------------- Audit Log ----------------
+
+    def insert_audit_log(
+        self,
+        *,
+        actor: str,
+        action: str,
+        target_type: str,
+        target_id: str,
+        before: Any = None,
+        after: Any = None,
+        note: str = "",
+        status: str = "ok",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_s = iso_utc(now or utc_now()) or ""
+        aid = f"aud_{uuid.uuid4().hex[:14]}"
+        before_s = json.dumps(before, ensure_ascii=False) if before is not None else None
+        after_s = json.dumps(after, ensure_ascii=False) if after is not None else None
+        with self.state._transaction() as conn:
+            conn.execute(
+                self._q(
+                    """
+                    INSERT INTO headroom_audit_log (
+                        id, ts_utc, actor, action, target_type, target_id, before_json, after_json, note, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """
+                ),
+                (aid, now_s, actor, action, target_type, target_id, before_s, after_s, note, status),
+            )
+        return {"id": aid, "ts_utc": now_s, "actor": actor, "action": action, "target_type": target_type, "target_id": target_id}
+
+    def list_audit_log(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        action: str | None = None,
+        target_type: str | None = None,
+        actor: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if action:
+            clauses.append("action LIKE ?")
+            params.append(f"%{action.strip()}%")
+        if target_type:
+            clauses.append("target_type = ?")
+            params.append(target_type.strip())
+        if actor:
+            clauses.append("actor LIKE ?")
+            params.append(f"%{actor.strip()}%")
+        if search:
+            pat = f"%{search.strip()}%"
+            clauses.append("(target_id LIKE ? OR note LIKE ? OR action LIKE ?)")
+            params.extend([pat, pat, pat])
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        lim = max(1, min(200, int(limit or 50)))
+        off = max(0, int(offset or 0))
+        with self.state._mutex:
+            total_row = _fetch_one(
+                self.state._driver.execute(self._q(f"SELECT COUNT(*) AS cnt FROM headroom_audit_log {where}"), tuple(params))
+            )
+            rows = _fetch_dicts(
+                self.state._driver.execute(
+                    self._q(
+                        f"""
+                        SELECT id, ts_utc, actor, action, target_type, target_id,
+                               before_json, after_json, note, status
+                        FROM headroom_audit_log {where}
+                        ORDER BY ts_utc DESC
+                        LIMIT ? OFFSET ?
+                        """
+                    ),
+                    tuple([*params, lim, off]),
+                )
+            )
+        for r in rows:
+            r["before"] = _parse_json(r.pop("before_json", None), None)
+            r["after"] = _parse_json(r.pop("after_json", None), None)
+        return {"total": int((total_row or {}).get("cnt") or 0), "items": rows}
+
+    # ---------------- Global DNC ----------------
+
+    def list_dnc_global(self) -> list[dict[str, Any]]:
+        with self.state._mutex:
+            return _fetch_dicts(
+                self.state._driver.execute("SELECT * FROM headroom_dnc_global ORDER BY created_at DESC")
+            )
+
+    def upsert_dnc_global(
+        self,
+        *,
+        e164: str,
+        reason: str = "",
+        added_by: str = "local-admin",
+        expires_at: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_s = iso_utc(now or utc_now()) or ""
+        with self.state._transaction() as conn:
+            conn.execute(
+                self._q(
+                    """
+                    INSERT INTO headroom_dnc_global (e164, reason, added_by, expires_at, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (e164) DO UPDATE SET
+                        reason = excluded.reason,
+                        added_by = excluded.added_by,
+                        expires_at = excluded.expires_at
+                    """
+                ),
+                (e164, reason[:200], added_by[:64], expires_at, now_s),
+            )
+            row = _fetch_one(conn.execute(self._q("SELECT * FROM headroom_dnc_global WHERE e164 = ?"), (e164,)))
+        assert row is not None
+        return row
+
+    def delete_dnc_global(self, e164: str) -> bool:
+        with self.state._transaction() as conn:
+            cur = conn.execute(self._q("DELETE FROM headroom_dnc_global WHERE e164 = ?"), (e164,))
+            return int(getattr(cur, "rowcount", 0) or 0) > 0
+
+    def is_dnc_global(self, e164: str, now: datetime | None = None) -> dict[str, Any] | None:
+        current = now or utc_now()
+        with self.state._mutex:
+            row = _fetch_one(
+                self.state._driver.execute(self._q("SELECT * FROM headroom_dnc_global WHERE e164 = ?"), (e164,))
+            )
+        if row is None:
+            return None
+        exp = parse_iso(row.get("expires_at"))
+        if exp is not None and exp <= current:
+            return None
+        return row
+
+    # ---------------- Off-Hours Test-Number Bypass Allowlist ----------------
+
+    def list_test_allowlist(self, *, active_only: bool = False, now: datetime | None = None) -> list[dict[str, Any]]:
+        current = now or utc_now()
+        with self.state._mutex:
+            rows = _fetch_dicts(
+                self.state._driver.execute("SELECT * FROM headroom_test_allowlist ORDER BY expires_at DESC")
+            )
+        if not active_only:
+            return rows
+        return [r for r in rows if (exp := parse_iso(r.get("expires_at"))) is not None and exp > current]
+
+    def upsert_test_allowlist(
+        self,
+        *,
+        e164: str,
+        label: str,
+        app_id: str | None,
+        max_calls_per_hour: int,
+        expires_at: str,
+        added_by: str = "local-admin",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_s = iso_utc(now or utc_now()) or ""
+        with self.state._transaction() as conn:
+            conn.execute(
+                self._q(
+                    """
+                    INSERT INTO headroom_test_allowlist (
+                        e164, label, app_id, max_calls_per_hour, expires_at, added_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (e164) DO UPDATE SET
+                        label = excluded.label,
+                        app_id = excluded.app_id,
+                        max_calls_per_hour = excluded.max_calls_per_hour,
+                        expires_at = excluded.expires_at,
+                        added_by = excluded.added_by
+                    """
+                ),
+                (e164, label[:80], (app_id or None), max(1, min(60, int(max_calls_per_hour))), expires_at, added_by[:64], now_s),
+            )
+            row = _fetch_one(conn.execute(self._q("SELECT * FROM headroom_test_allowlist WHERE e164 = ?"), (e164,)))
+        assert row is not None
+        return row
+
+    def delete_test_allowlist(self, e164: str) -> bool:
+        with self.state._transaction() as conn:
+            cur = conn.execute(self._q("DELETE FROM headroom_test_allowlist WHERE e164 = ?"), (e164,))
+            return int(getattr(cur, "rowcount", 0) or 0) > 0
+
+    def check_test_allowlist(
+        self,
+        e164: str,
+        *,
+        app_id: str,
+        now: datetime | None = None,
+    ) -> tuple[bool, dict[str, Any] | None, str]:
+        current = now or utc_now()
+        with self.state._mutex:
+            row = _fetch_one(
+                self.state._driver.execute(self._q("SELECT * FROM headroom_test_allowlist WHERE e164 = ?"), (e164,))
+            )
+            if row is None:
+                return False, None, ""
+            exp = parse_iso(row.get("expires_at"))
+            if exp is None or exp <= current:
+                return False, row, "allowlist_expired"
+            bound_app = row.get("app_id")
+            if bound_app and str(bound_app) != app_id:
+                return False, row, "allowlist_app_mismatch"
+            since_s = iso_utc(current - timedelta(hours=1)) or ""
+            cnt_row = _fetch_one(
+                self.state._driver.execute(
+                    self._q(
+                        """
+                        SELECT COUNT(*) AS cnt FROM headroom_calls
+                        WHERE to_number = ? AND direction = 'outbound' AND created_at >= ?
+                        """
+                    ),
+                    (e164, since_s),
+                )
+            )
+            recent_cnt = int((cnt_row or {}).get("cnt") or 0)
+            limit = int(row.get("max_calls_per_hour") or 5)
+            if recent_cnt >= limit:
+                return False, row, "allowlist_rate_exceeded"
+        return True, row, ""
+
+    # ---------------- Node Overrides ----------------
+
+    def list_node_overrides(self) -> dict[str, dict[str, Any]]:
+        with self.state._mutex:
+            rows = _fetch_dicts(self.state._driver.execute("SELECT * FROM headroom_node_overrides"))
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            r["cordoned"] = bool(r.get("cordoned"))
+            out[str(r["node_id"])] = r
+        return out
+
+    def get_node_override(self, node_id: str) -> dict[str, Any] | None:
+        with self.state._mutex:
+            row = _fetch_one(
+                self.state._driver.execute(self._q("SELECT * FROM headroom_node_overrides WHERE node_id = ?"), (node_id,))
+            )
+        if row is not None:
+            row["cordoned"] = bool(row.get("cordoned"))
+        return row
+
+    def upsert_node_override(
+        self,
+        node_id: str,
+        fields: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_s = iso_utc(now or utc_now()) or ""
+        existing = self.get_node_override(node_id) or {}
+        cordoned = 1 if bool(fields.get("cordoned", existing.get("cordoned", False))) else 0
+        req_cap = fields.get("requested_cap", existing.get("requested_cap"))
+        prewarm_at = fields.get("prewarm_at", existing.get("prewarm_at"))
+        emergency_at = fields.get("emergency_at", existing.get("emergency_at"))
+        sip_ip = fields.get("sip_public_ip", existing.get("sip_public_ip"))
+        manual_cap = fields.get("manual_verified_capacity", existing.get("manual_verified_capacity"))
+        manual_note = str(fields.get("manual_capacity_note", existing.get("manual_capacity_note", "")) or "")[:200]
+        with self.state._transaction() as conn:
+            conn.execute(
+                self._q(
+                    """
+                    INSERT INTO headroom_node_overrides (
+                        node_id, cordoned, requested_cap, prewarm_at, emergency_at,
+                        sip_public_ip, manual_verified_capacity, manual_capacity_note, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (node_id) DO UPDATE SET
+                        cordoned = excluded.cordoned,
+                        requested_cap = excluded.requested_cap,
+                        prewarm_at = excluded.prewarm_at,
+                        emergency_at = excluded.emergency_at,
+                        sip_public_ip = excluded.sip_public_ip,
+                        manual_verified_capacity = excluded.manual_verified_capacity,
+                        manual_capacity_note = excluded.manual_capacity_note,
+                        updated_at = excluded.updated_at
+                    """
+                ),
+                (
+                    node_id,
+                    cordoned,
+                    int(req_cap) if req_cap not in (None, "") else None,
+                    int(prewarm_at) if prewarm_at not in (None, "") else None,
+                    int(emergency_at) if emergency_at not in (None, "") else None,
+                    str(sip_ip).strip() if sip_ip not in (None, "") else None,
+                    int(manual_cap) if manual_cap not in (None, "") else None,
+                    manual_note,
+                    now_s,
+                ),
+            )
+        return self.get_node_override(node_id) or {"node_id": node_id}
+
+    # ---------------- Paginated Calls Search ----------------
+
+    def query_calls(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        app_id: str | None = None,
+        tenant_id: str | None = None,
+        direction: str | None = None,
+        status: str | None = None,
+        outcome: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if app_id:
+            clauses.append("app_id = ?")
+            params.append(app_id.strip())
+        if tenant_id:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id.strip())
+        if direction in ("inbound", "outbound"):
+            clauses.append("direction = ?")
+            params.append(direction)
+        if status:
+            clauses.append("status = ?")
+            params.append(status.strip())
+        if outcome:
+            clauses.append("outcome = ?")
+            params.append(outcome.strip())
+        if date_from:
+            clauses.append("ist_date >= ?")
+            params.append(date_from.strip())
+        if date_to:
+            clauses.append("ist_date <= ?")
+            params.append(date_to.strip())
+        if search:
+            pat = f"%{search.strip()}%"
+            clauses.append("(call_id LIKE ? OR external_call_id LIKE ? OR from_number LIKE ? OR to_number LIKE ? OR outcome LIKE ?)")
+            params.extend([pat, pat, pat, pat, pat])
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        lim = max(1, min(200, int(limit or 50)))
+        off = max(0, int(offset or 0))
+        with self.state._mutex:
+            total_row = _fetch_one(
+                self.state._driver.execute(self._q(f"SELECT COUNT(*) AS cnt FROM headroom_calls {where}"), tuple(params))
+            )
+            rows = _fetch_dicts(
+                self.state._driver.execute(
+                    self._q(
+                        f"""
+                        SELECT call_id, app_id, tenant_id, external_call_id, direction, status,
+                               from_number, to_number, node_id, lease_id, routing_slot, room_name,
+                               ist_date, language, outcome, failure_reason, extracted_data_json,
+                               turns_json, recording_ref, duration_seconds, avg_latency_ms,
+                               interrupted_turns, false_interrupts, answered_at, ended_at,
+                               created_at, updated_at
+                        FROM headroom_calls {where}
+                        ORDER BY created_at DESC
+                        LIMIT ? OFFSET ?
+                        """
+                    ),
+                    tuple([*params, lim, off]),
+                )
+            )
+            call_ids = [str(r["call_id"]) for r in rows]
+            usage_by_call: dict[str, dict[str, Any]] = {}
+            if call_ids:
+                ph = ", ".join(["?"] * len(call_ids))
+                u_rows = _fetch_dicts(
+                    self.state._driver.execute(
+                        self._q(
+                            f"""
+                            SELECT call_id, model, stt_audio_seconds, llm_input_tokens,
+                                   llm_cached_tokens, llm_output_tokens, tts_characters,
+                                   sip_minutes_billed, estimated_cost_inr, metrics_json
+                            FROM headroom_usage_ledger
+                            WHERE kind = 'voice_call' AND call_id IN ({ph})
+                            """
+                        ),
+                        tuple(call_ids),
+                    )
+                )
+                for ur in u_rows:
+                    cid = str(ur["call_id"])
+                    usage_by_call[cid] = {
+                        "model": ur.get("model") or "",
+                        "stt_audio_seconds": float(ur.get("stt_audio_seconds") or 0.0),
+                        "llm_input_tokens": int(ur.get("llm_input_tokens") or 0),
+                        "llm_cached_tokens": int(ur.get("llm_cached_tokens") or 0),
+                        "llm_output_tokens": int(ur.get("llm_output_tokens") or 0),
+                        "tts_characters": int(ur.get("tts_characters") or 0),
+                        "sip_minutes_billed": float(ur.get("sip_minutes_billed") or 0.0),
+                        "estimated_cost_inr": float(ur.get("estimated_cost_inr") or 0.0),
+                        "metrics": _parse_json(ur.get("metrics_json"), {}),
+                    }
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            cid = str(r["call_id"])
+            items.append(
+                {
+                    "call_id": cid,
+                    "app_id": str(r["app_id"]),
+                    "tenant_id": str(r["tenant_id"]),
+                    "external_call_id": str(r["external_call_id"]),
+                    "direction": str(r["direction"]),
+                    "status": str(r["status"]),
+                    "from_number": str(r["from_number"]),
+                    "to_number": str(r["to_number"]),
+                    "node_id": r.get("node_id"),
+                    "lease_id": r.get("lease_id"),
+                    "routing_slot": r.get("routing_slot"),
+                    "room_name": r.get("room_name"),
+                    "ist_date": str(r["ist_date"]),
+                    "language": str(r.get("language") or "English"),
+                    "outcome": str(r.get("outcome") or ""),
+                    "failure_reason": str(r.get("failure_reason") or ""),
+                    "extracted_data": _parse_json(r.get("extracted_data_json"), {}),
+                    "turns": _parse_json(r.get("turns_json"), []),
+                    "has_recording": bool(r.get("recording_ref")),
+                    "duration_seconds": int(r.get("duration_seconds") or 0),
+                    "avg_latency_ms": float(r["avg_latency_ms"]) if r.get("avg_latency_ms") is not None else None,
+                    "interrupted_turns": int(r.get("interrupted_turns") or 0),
+                    "false_interrupts": int(r.get("false_interrupts") or 0),
+                    "answered_at": r.get("answered_at"),
+                    "ended_at": r.get("ended_at"),
+                    "created_at": str(r.get("created_at") or ""),
+                    "usage": usage_by_call.get(cid),
+                }
+            )
+        return {"total": int((total_row or {}).get("cnt") or 0), "limit": lim, "offset": off, "items": items}

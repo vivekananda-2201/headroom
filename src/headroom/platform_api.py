@@ -10,17 +10,24 @@ from typing import Any
 
 from aiohttp import web
 
+from .admin_api import (
+    _validate_app_urls_payload,
+    current_slot_range,
+    enforce_safe_lock,
+    register_admin_v030_routes,
+    sync_trunks_across_nodes,
+)
 from .ai import AiService
+from .audit import actor_from_request, record_audit
 from .calls import CallOrchestrator
 from .config import Config
 from .controller import FleetController
 from .leases import HeadroomError, utc_now
 from .log_stream import LogRingBufferHandler
-from .migrations import routing_slot_numbers
 from .platform_store import PlatformStore
 from .policy import RuntimePolicyManager
 from .recordings import RecordingStore
-from .security import generate_app_credentials, ist_date_str, normalize_e164, verify_recording_token
+from .security import generate_app_credentials, ist_date_str, normalize_e164, validate_admin_url, verify_recording_token
 from .telephony_vobiz import verify_vobiz_token
 from .usage import summarize_usage_rows
 from .webhooks import WebhookDispatcher
@@ -399,11 +406,13 @@ def register_platform_routes(
 
     async def admin_create_app(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
+        enforce_safe_lock(policy_manager)
         body = await _json_body(request, required=True)
         app_id = str(body.get("app_id") or "").strip().lower()
         name = str(body.get("name") or app_id).strip()
         if not app_id:
             raise HeadroomError("'app_id' is required")
+        _validate_app_urls_payload(body)
         api_key, prefix, key_hash, wh_secret = generate_app_credentials(app_id)
         row = await asyncio.to_thread(
             pstore.upsert_app,
@@ -420,6 +429,9 @@ def register_platform_routes(
             active=bool(body.get("active", True)),
             now=utc_now(),
         )
+        await record_audit(
+            pstore, actor=actor_from_request(request), action="app.create", target_type="app", target_id=app_id, after=row
+        )
         return web.json_response(
             {"app": row, "api_key": api_key, "webhook_secret": wh_secret},
             status=201,
@@ -432,11 +444,17 @@ def register_platform_routes(
 
     async def admin_upsert_number(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
+        enforce_safe_lock(policy_manager)
         body = await _json_body(request, required=True)
         e164 = normalize_e164(str(body.get("e164") or ""))
         app_id = str(body.get("app_id") or "").strip().lower()
         if not app_id or await asyncio.to_thread(pstore.get_app, app_id) is None:
             raise HeadroomError(f"Unknown app_id {app_id!r}")
+        ctx_url = str(body.get("context_webhook_url") or "").strip()
+        try:
+            validate_admin_url(ctx_url, allow_empty=True)
+        except ValueError as exc:
+            raise HeadroomError(f"Invalid context_webhook_url: {exc}") from exc
         row = await asyncio.to_thread(
             pstore.upsert_number,
             e164=e164,
@@ -444,53 +462,59 @@ def register_platform_routes(
             label=str(body.get("label") or ""),
             direction=str(body.get("direction") or "both"),
             daily_limit=int(body.get("daily_limit") or 250),
-            context_webhook_url=str(body.get("context_webhook_url") or ""),
+            context_webhook_url=ctx_url,
             vobiz_app_id=str(body.get("vobiz_app_id") or ""),
             active=bool(body.get("active", True)),
             now=utc_now(),
+        )
+        await record_audit(
+            pstore, actor=actor_from_request(request), action="number.upsert", target_type="number", target_id=e164, after=row
         )
         return web.json_response({"number": row}, status=201)
 
     async def admin_deactivate_app(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
+        enforce_safe_lock(policy_manager)
         app_id = request.match_info["app_id"].strip().lower()
         row = await asyncio.to_thread(pstore.set_app_active, app_id, False, now=utc_now())
         if row is None:
             return web.json_response({"error": "not_found"}, status=404)
+        await record_audit(
+            pstore, actor=actor_from_request(request), action="app.deactivate", target_type="app", target_id=app_id, after={"active": False}
+        )
         return web.json_response({"ok": True, "app": row})
 
     async def admin_delete_number(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
+        enforce_safe_lock(policy_manager)
         e164 = normalize_e164(request.match_info["e164"])
         deleted = await asyncio.to_thread(pstore.delete_number, e164)
         if not deleted:
             return web.json_response({"error": "not_found"}, status=404)
+        await record_audit(
+            pstore, actor=actor_from_request(request), action="number.delete", target_type="number", target_id=e164
+        )
         return web.json_response({"ok": True, "e164": e164})
 
     async def admin_list_slots(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
-        return web.json_response({"slots": await asyncio.to_thread(pstore.list_routing_slots)})
+        start, count = await asyncio.to_thread(current_slot_range, config, pstore)
+        return web.json_response({"start": start, "count": count, "slots": await asyncio.to_thread(pstore.list_routing_slots)})
 
     async def admin_sync_trunks(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
-        slots = list(routing_slot_numbers(config.platform.routing_slot_start, config.platform.routing_slot_count))
-        active_nums = [
-            str(n["e164"])
-            for n in await asyncio.to_thread(pstore.list_numbers, active_only=True)
-            if n["direction"] in ("outbound", "both")
-        ]
-        results: dict[str, Any] = {}
-        for node in config.nodes:
-            if node.unified_node_port is None:
-                continue
-            try:
-                results[node.id] = await controller.nodes.sync_trunks(
-                    node,
-                    routing_slots=slots,
-                    outbound_numbers=active_nums,
-                )
-            except Exception as exc:
-                results[node.id] = {"error": str(exc)}
+        enforce_safe_lock(policy_manager)
+        body = await _json_body(request, required=False)
+        only_node = str(body.get("node_id") or "").strip() or None
+        results = await sync_trunks_across_nodes(config, pstore, controller, only_node_id=only_node)
+        await record_audit(
+            pstore,
+            actor=actor_from_request(request),
+            action="trunks.sync",
+            target_type="trunks",
+            target_id=only_node or "all",
+            after=results,
+        )
         return web.json_response({"results": results})
 
     # ---------------- Control Center APIs (/v1/admin/*, loopback-only) ----------------
@@ -508,6 +532,7 @@ def register_platform_routes(
         node_records = {
             rec.node_id: rec for rec in await asyncio.to_thread(controller.store.list_nodes, node_order)
         }
+        node_overrides = await asyncio.to_thread(pstore.list_node_overrides)
         nodes_out: list[dict[str, Any]] = []
         for row in snap.nodes:
             nid = str(row["id"])
@@ -528,6 +553,7 @@ def register_platform_routes(
                     "cooldown_until": rec.cooldown_until.isoformat() if (rec and rec.cooldown_until) else None,
                     "cooldown_remaining_seconds": cooldown_rem,
                     "unified_node_port": ncfg.unified_node_port if ncfg else None,
+                    "override": node_overrides.get(nid),
                     "telemetry": controller.latest_telemetry.get(nid),
                 }
             )
@@ -546,6 +572,9 @@ def register_platform_routes(
         outbox_out = await asyncio.to_thread(pstore.list_outbox_attention, limit=50)
         global_inflight, _ = await asyncio.to_thread(pstore.inflight_counts, now=now)
         pacer_out = calls.pacer.snapshot(effective_inflight=global_inflight)
+        slot_start, slot_count = await asyncio.to_thread(current_slot_range, config, pstore)
+        dnc_out = await asyncio.to_thread(pstore.list_dnc_global)
+        allow_out = await asyncio.to_thread(pstore.list_test_allowlist, now=now)
 
         return web.json_response(
             {
@@ -554,6 +583,7 @@ def register_platform_routes(
                 "policy_state": pstate.to_dict(),
                 "policy": policy_manager.current.to_dict() if policy_manager is not None else None,
                 "pacer": pacer_out,
+                "routing_slot_range": {"start": slot_start, "count": slot_count},
                 "fleet": {
                     "total_capacity": snap.total_capacity,
                     "ready_nodes": snap.ready_nodes,
@@ -571,6 +601,8 @@ def register_platform_routes(
                 "calls": calls_out,
                 "apps": apps_out,
                 "numbers": numbers_out,
+                "dnc_global": dnc_out,
+                "test_allowlist": allow_out,
                 "usage_summary_today": summarize_usage_rows(usage_rows),
                 "outbox": outbox_out,
             }
@@ -594,61 +626,100 @@ def register_platform_routes(
         if policy_manager is None:
             return web.json_response({"error": "policy_manager_unavailable"}, status=503)
         body = await _json_body(request, required=True)
+        before = policy_manager.current.to_dict()
+        # Allow emergency kill-switch toggles even when read_only_safe_lock is active.
+        only_kill_switches = bool(body) and set(body.keys()) <= {"kill_switches"}
+        if not only_kill_switches:
+            enforce_safe_lock(policy_manager)
+        merged_input = {**before, **body} if only_kill_switches else body
         now = utc_now()
         snap = await asyncio.to_thread(
             controller.store.fleet_snapshot, tuple(n.id for n in config.nodes), 0, now
         )
         try:
             updated, pstate = await asyncio.to_thread(
-                policy_manager.update, body, total_capacity=snap.total_capacity, now=now
+                policy_manager.update, merged_input, total_capacity=snap.total_capacity, now=now
             )
         except ValueError as exc:
             return web.json_response({"error": "validation_error", "detail": str(exc)}, status=400)
         controller.request_urgent_wake()
+        await record_audit(
+            pstore,
+            actor=actor_from_request(request),
+            action="policy.kill_switch" if only_kill_switches else "policy.update",
+            target_type="policy",
+            target_id="runtime_policy",
+            before=before,
+            after=updated.to_dict(),
+        )
         return web.json_response({"ok": True, "policy": updated.to_dict(), "policy_state": pstate.to_dict()})
 
     async def admin_node_start(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
+        enforce_safe_lock(policy_manager)
         node_id = request.match_info["node_id"]
         res = await controller.manual_start_node(node_id, utc_now())
+        await record_audit(
+            pstore, actor=actor_from_request(request), action="node.start", target_type="node", target_id=node_id, after=res
+        )
         return web.json_response(res, status=202)
 
     async def admin_node_drain(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
+        enforce_safe_lock(policy_manager)
         node_id = request.match_info["node_id"]
         body = await _json_body(request, required=True)
         drain_flag = body.get("drain")
         if type(drain_flag) is not bool:
             raise HeadroomError("'drain' must be a boolean")
         res = await controller.set_admin_drain(node_id, drain_flag, utc_now())
+        await record_audit(
+            pstore, actor=actor_from_request(request), action="node.drain", target_type="node", target_id=node_id, after=res
+        )
         return web.json_response(res, status=200)
 
     async def admin_node_stop(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
+        enforce_safe_lock(policy_manager)
         node_id = request.match_info["node_id"]
         body = await _json_body(request, required=False)
         drain_first = bool(body.get("drain_first", False))
         res = await controller.manual_stop_node(node_id, drain_first=drain_first, now=utc_now())
+        await record_audit(
+            pstore, actor=actor_from_request(request), action="node.stop", target_type="node", target_id=node_id, after=res
+        )
         return web.json_response(res, status=200)
 
     async def admin_node_qualify(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
+        enforce_safe_lock(policy_manager)
         node_id = request.match_info["node_id"]
         await controller.trigger_manual_qualification(node_id, utc_now())
+        await record_audit(
+            pstore, actor=actor_from_request(request), action="node.qualify", target_type="node", target_id=node_id
+        )
         return web.json_response({"node_id": node_id, "status": "started"}, status=202)
 
     async def admin_lease_release(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
+        enforce_safe_lock(policy_manager)
         lease_id = request.match_info["lease_id"]
         res = await controller.manual_release_lease(lease_id, utc_now())
+        await record_audit(
+            pstore, actor=actor_from_request(request), action="lease.release", target_type="lease", target_id=lease_id, after=res
+        )
         return web.json_response(res, status=200)
 
     async def admin_outbox_retry(request: web.Request) -> web.Response:
         _require_admin_token(request, config)
+        enforce_safe_lock(policy_manager)
         delivery_id = request.match_info["delivery_id"]
         res = await asyncio.to_thread(pstore.retry_outbox_event, delivery_id, utc_now())
         if res is None:
             return web.json_response({"error": "not_found"}, status=404)
+        await record_audit(
+            pstore, actor=actor_from_request(request), action="outbox.retry", target_type="outbox", target_id=delivery_id, after=res
+        )
         return web.json_response({"ok": True, **res}, status=200)
 
     async def admin_logs_history(request: web.Request) -> web.Response:
@@ -757,3 +828,17 @@ def register_platform_routes(
     app.router.add_delete("/v1/admin/numbers/{e164}", admin_delete_number)
     app.router.add_get("/v1/admin/routing-slots", admin_list_slots)
     app.router.add_post("/v1/admin/trunks/sync", admin_sync_trunks)
+
+    register_admin_v030_routes(
+        app,
+        config=config,
+        pstore=pstore,
+        controller=controller,
+        calls=calls,
+        recordings=recordings,
+        runtime_state=runtime_state,
+        policy_manager=policy_manager,
+        require_admin=_require_admin_token,
+        require_app=_require_app,
+        json_body=_json_body,
+    )

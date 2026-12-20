@@ -526,6 +526,62 @@ class HeadroomNodeService:
         )
         return web.json_response({"ok": True, "transferred_to": transfer_to})
 
+    async def handle_list_trunks(self, request: web.Request) -> web.Response:
+        """Read-only LiveKit trunk & dispatch-rule inspector (passwords strictly redacted)."""
+        self._check_auth(request)
+        from livekit import api
+
+        assert self._lk is not None
+        in_res = await self._lk.sip.list_inbound_trunk(api.ListSIPInboundTrunkRequest())
+        out_res = await self._lk.sip.list_outbound_trunk(api.ListSIPOutboundTrunkRequest())
+        rule_res = await self._lk.sip.list_dispatch_rule(api.ListSIPDispatchRuleRequest())
+        inbound = [
+            {
+                "id": str(t.sip_trunk_id),
+                "name": str(t.name),
+                "numbers": sorted(str(n) for n in t.numbers),
+                "krisp_enabled": bool(getattr(t, "krisp_enabled", False)),
+            }
+            for t in in_res.items
+        ]
+        outbound = [
+            {
+                "id": str(t.sip_trunk_id),
+                "name": str(t.name),
+                "address": str(t.address),
+                "numbers": sorted(str(n) for n in t.numbers),
+                "auth_username": str(getattr(t, "auth_username", "") or ""),
+                "has_password": bool(getattr(t, "auth_password", "")),
+                "password_len": len(str(getattr(t, "auth_password", "") or "")),
+            }
+            for t in out_res.items
+        ]
+        rules = [
+            {
+                "id": str(r.sip_dispatch_rule_id),
+                "name": str(r.name),
+                "trunk_ids": list(r.trunk_ids),
+                "agents": [a.agent_name for a in r.room_config.agents] if r.HasField("room_config") else [],
+            }
+            for r in rule_res.items
+        ]
+        return web.json_response({"inbound": inbound, "outbound": outbound, "dispatch_rules": rules})
+
+    async def handle_hangup(self, request: web.Request) -> web.Response:
+        """Clean hangup: delete the LiveKit room ONLY so headroom-voice finalizes recording, usage, and lease."""
+        self._check_auth(request)
+        from livekit import api
+
+        call_id = request.match_info["call_id"]
+        body = await request.json() if request.can_read_body else {}
+        info = self.call_rooms.get(call_id)
+        room_name = info[0] if info is not None else str((body or {}).get("room_name") or "").strip()
+        if not room_name:
+            return web.json_response({"ok": False, "error": "call room not tracked"}, status=404)
+        assert self._lk is not None
+        await self._lk.room.delete_room(api.DeleteRoomRequest(room=room_name))
+        return web.json_response({"ok": True, "call_id": call_id, "room_name": room_name})
+
     async def handle_sync_trunks(self, request: web.Request) -> web.Response:
         self._check_auth(request)
         body = await request.json()
@@ -564,6 +620,8 @@ def create_node_app(service: HeadroomNodeService) -> web.Application:
     app.router.add_post("/internal/v1/jobs", service.handle_dispatch_job)
     app.router.add_get("/internal/v1/jobs/{attempt}", service.handle_job_status)
     app.router.add_post("/internal/v1/calls/{call_id}/transfer", service.handle_transfer)
+    app.router.add_post("/internal/v1/calls/{call_id}/hangup", service.handle_hangup)
+    app.router.add_get("/internal/v1/trunks", service.handle_list_trunks)
     app.router.add_post("/internal/v1/trunks/sync", service.handle_sync_trunks)
     return app
 

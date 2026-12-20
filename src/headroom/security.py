@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 IST = timezone(timedelta(hours=5, minutes=30))
 _E164_RE = re.compile(r"^\+[1-9][0-9]{6,14}$")
 _DIGITS_RE = re.compile(r"[^0-9+]")
-_METADATA_HOSTS = frozenset({"metadata", "metadata.google.internal", "169.254.169.254"})
+_METADATA_HOSTS = frozenset({"metadata", "metadata.google.internal", "metadata.goog", "169.254.169.254"})
 _BLOCKED_LOCAL_HOSTNAMES = frozenset({"localhost", "0.0.0.0", "127.0.0.1", "::1"})
 
 
@@ -164,6 +164,58 @@ def verify_recording_token(
         return False
     expected = sign_recording_token(secret, call_id, exp_epoch)
     return hmac.compare_digest(expected, sig.strip())
+
+
+def sign_admin_recording_token(secret: str, call_id: str, exp_epoch: int) -> str:
+    """Sign short-lived admin playback token with a distinct domain separator."""
+    msg = f"admin_recording:{call_id}:{exp_epoch}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def verify_admin_recording_token(
+    secret: str,
+    call_id: str,
+    exp_raw: str,
+    sig: str,
+    *,
+    now_epoch: int | None = None,
+) -> bool:
+    """Verify short-lived admin recording playback query parameters."""
+    if not secret or not exp_raw or not sig:
+        return False
+    try:
+        exp_epoch = int(exp_raw)
+    except ValueError:
+        return False
+    current = int(time_mod.time()) if now_epoch is None else int(now_epoch)
+    if exp_epoch < current:
+        return False
+    expected = sign_admin_recording_token(secret, call_id, exp_epoch)
+    return hmac.compare_digest(expected, sig.strip())
+
+
+def validate_admin_url(raw_url: str, *, allow_empty: bool = False) -> str:
+    """Validate configurable URLs in admin APIs: allow loopback/VPC/public http(s), block cloud metadata/link-local."""
+    raw = str(raw_url or "").strip()
+    if not raw:
+        if allow_empty:
+            return ""
+        raise ValueError("URL must not be empty")
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError("URL must use http or https")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("URL missing hostname")
+    if host in _METADATA_HOSTS or host.endswith(".metadata.google.internal") or host.endswith(".metadata.goog"):
+        raise ValueError("Access to cloud metadata endpoint is forbidden")
+    try:
+        ip_lit = ipaddress.ip_address(host)
+    except ValueError:
+        ip_lit = None
+    if ip_lit is not None and (str(ip_lit) == "169.254.169.254" or ip_lit.is_link_local):
+        raise ValueError("Link-local and metadata IPs are forbidden")
+    return raw
 
 
 def origin_of(url: str) -> str:

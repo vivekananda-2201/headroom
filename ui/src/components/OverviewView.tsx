@@ -265,6 +265,23 @@ export function OverviewView({ overview, onRefresh, notify }: Props) {
                     <Wrench className="h-3.5 w-3.5" />
                     Re-Qualify
                   </button>
+                  <button
+                    disabled={busyKey !== ""}
+                    onClick={() =>
+                      void runAction(`cordon:${node.id}`, async () => {
+                        const nextCordon = !(node.override?.cordoned ?? false);
+                        await api.updateNodeOverrides(node.id, { cordoned: nextCordon });
+                        notify("ok", `${node.id} ${nextCordon ? "cordoned" : "uncordoned"}.`);
+                      })
+                    }
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+                      node.override?.cordoned
+                        ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                        : "border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800"
+                    }`}
+                  >
+                    {node.override?.cordoned ? "Uncordon" : "Cordon"}
+                  </button>
                   <span className="ml-auto inline-flex items-center gap-1 text-[11px] text-slate-500">
                     <Power className="h-3 w-3" />
                     {node.unified_node_port ? `:${node.unified_node_port}` : "legacy"}

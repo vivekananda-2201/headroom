@@ -8,6 +8,7 @@ from typing import Any
 from .leases import iso_utc, utc_now
 
 PLATFORM_MIGRATION_0001 = "0001_unified_platform_tables"
+PLATFORM_MIGRATION_0002 = "0002_control_center_v030"
 
 DEFAULT_ROUTING_SLOT_START = 770001
 DEFAULT_ROUTING_SLOT_COUNT = 30
@@ -187,6 +188,98 @@ _PLATFORM_STATEMENTS_0001: tuple[str, ...] = (
     """,
 )
 
+_PLATFORM_STATEMENTS_0002: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS headroom_audit_log (
+        id          TEXT PRIMARY KEY,
+        ts_utc      TEXT NOT NULL,
+        actor       TEXT NOT NULL,
+        action      TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id   TEXT NOT NULL,
+        before_json TEXT,
+        after_json  TEXT,
+        note        TEXT NOT NULL DEFAULT '',
+        status      TEXT NOT NULL DEFAULT 'ok'
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_headroom_audit_ts
+        ON headroom_audit_log (ts_utc DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_headroom_audit_target
+        ON headroom_audit_log (target_type, target_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS headroom_dnc_global (
+        e164       TEXT PRIMARY KEY,
+        reason     TEXT NOT NULL DEFAULT '',
+        added_by   TEXT NOT NULL DEFAULT 'local-admin',
+        expires_at TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS headroom_test_allowlist (
+        e164               TEXT PRIMARY KEY,
+        label              TEXT NOT NULL DEFAULT '',
+        app_id             TEXT,
+        max_calls_per_hour INTEGER NOT NULL DEFAULT 5,
+        expires_at         TEXT NOT NULL,
+        added_by           TEXT NOT NULL DEFAULT 'local-admin',
+        created_at         TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS headroom_daily_counter_resets (
+        id           TEXT PRIMARY KEY,
+        e164         TEXT NOT NULL,
+        ist_date     TEXT NOT NULL,
+        reset_offset INTEGER NOT NULL DEFAULT 0,
+        reason       TEXT NOT NULL DEFAULT '',
+        actor        TEXT NOT NULL DEFAULT 'local-admin',
+        created_at   TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_headroom_counter_resets_day
+        ON headroom_daily_counter_resets (e164, ist_date)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS headroom_node_overrides (
+        node_id                  TEXT PRIMARY KEY,
+        cordoned                 INTEGER NOT NULL DEFAULT 0,
+        requested_cap            INTEGER,
+        prewarm_at               INTEGER,
+        emergency_at             INTEGER,
+        sip_public_ip            TEXT,
+        manual_verified_capacity INTEGER,
+        manual_capacity_note     TEXT NOT NULL DEFAULT '',
+        updated_at               TEXT NOT NULL
+    )
+    """,
+)
+
+_APPS_EXTRA_COLUMNS_0002: tuple[tuple[str, str], ...] = (
+    ("max_call_seconds", "INTEGER"),
+    ("allowed_directions", "TEXT NOT NULL DEFAULT 'both'"),
+    ("monthly_budget_inr", "REAL"),
+    ("budget_mode", "TEXT NOT NULL DEFAULT 'warn'"),
+    ("default_llm_model", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
+def _table_columns(conn: Any, table_name: str, placeholder: str) -> set[str]:
+    if placeholder == "?":
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {str(r[1]) for r in rows}
+    rows = conn.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = %s",
+        (table_name,),
+    ).fetchall()
+    return {str(r[0]) for r in rows}
+
 
 def routing_slot_numbers(
     start: int = DEFAULT_ROUTING_SLOT_START,
@@ -235,5 +328,24 @@ def apply_platform_migrations(
             (PLATFORM_MIGRATION_0001, now_s),
         )
         applied.append(PLATFORM_MIGRATION_0001)
+
+    for stmt in _PLATFORM_STATEMENTS_0002:
+        conn.execute(stmt)
+
+    app_cols = _table_columns(conn, "headroom_apps", placeholder)
+    for col_name, col_ddl in _APPS_EXTRA_COLUMNS_0002:
+        if col_name not in app_cols:
+            conn.execute(f"ALTER TABLE headroom_apps ADD COLUMN {col_name} {col_ddl}")
+
+    existing_0002 = conn.execute(
+        q("SELECT version FROM headroom_schema_migrations WHERE version = ?"),
+        (PLATFORM_MIGRATION_0002,),
+    ).fetchone()
+    if existing_0002 is None:
+        conn.execute(
+            q("INSERT INTO headroom_schema_migrations (version, applied_at) VALUES (?, ?)"),
+            (PLATFORM_MIGRATION_0002, now_s),
+        )
+        applied.append(PLATFORM_MIGRATION_0002)
 
     return applied

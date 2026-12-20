@@ -101,27 +101,71 @@ class CallOrchestrator:
         enforce_trai = bool(body.get("enforce_trai_window", app["trai_enforce"]))
         override_on = os.getenv(self.config.telephony.trai_override_env, "").strip().lower() in ("1", "true", "yes")
         now = utc_now()
+        pol = self.policy_manager.current if self.policy_manager is not None else None
+
+        # Per-app allowed directions guard.
+        app_dirs = str(app.get("allowed_directions") or "both").lower()
+        if app_dirs not in ("both", "outbound"):
+            err = HeadroomError(f"App {app['app_id']!r} is not allowed to place outbound calls")
+            err.status_code = 403
+            err.code = "direction_forbidden"
+            raise err
+
+        # Emergency kill switch & global DNC always checked first (even for allowlisted numbers).
+        if pol is not None and pol.kill_switches.pause_outbound:
+            err = HeadroomError(pol.kill_switches.maintenance_message or "Outbound calling is paused by emergency kill switch")
+            err.status_code = 503
+            err.code = "kill_switch_outbound"
+            raise err
+
+        dnc_row = await asyncio.to_thread(self.pstore.is_dnc_global, to_number, now)
+        if dnc_row is not None:
+            err = HeadroomError(f"Destination {to_number} is on the global DNC blocklist")
+            err.status_code = 422
+            err.code = "global_dnc_blocked"
+            raise err
+
         if enforce_trai and not override_on:
             if self.policy_manager is not None:
                 pstate = self.policy_manager.evaluate(now)
                 if not pstate.outbound_allowed:
-                    code = pstate.outbound_block_reason or "trai_window_closed"
-                    if code == "holiday_shutdown":
-                        msg = (
-                            f"Outbound calling blocked for full shutdown"
-                            + (f" ({pstate.active_holiday_name})" if pstate.active_holiday_name else "")
-                        )
-                    elif code == "holiday_off_hours":
-                        msg = (
-                            f"Outbound calling blocked for holiday/day-off"
-                            + (f" ({pstate.active_holiday_name})" if pstate.active_holiday_name else "")
+                    allowed_test, allow_row, _ = await asyncio.to_thread(
+                        self.pstore.check_test_allowlist, to_number, app_id=app["app_id"], now=now
+                    )
+                    if allowed_test and allow_row is not None:
+                        await asyncio.to_thread(
+                            self.pstore.insert_audit_log,
+                            actor=f"app:{app['app_id']}",
+                            action="test_allowlist.used",
+                            target_type="test_allowlist",
+                            target_id=to_number,
+                            after={"external_call_id": external_call_id, "label": allow_row.get("label", "")},
+                            note="Permitted off-hours outbound test call via allowlist",
+                            now=now,
                         )
                     else:
-                        msg = f"Outbound calling blocked outside {pstate.schedule_label}"
-                    err = HeadroomError(msg)
-                    err.status_code = 422
-                    err.code = code
-                    raise err
+                        code = pstate.outbound_block_reason or "trai_window_closed"
+                        if code == "holiday_shutdown":
+                            msg = (
+                                "Outbound calling blocked for full shutdown"
+                                + (f" ({pstate.active_holiday_name})" if pstate.active_holiday_name else "")
+                            )
+                        elif code == "holiday_off_hours":
+                            msg = (
+                                "Outbound calling blocked for holiday/day-off"
+                                + (f" ({pstate.active_holiday_name})" if pstate.active_holiday_name else "")
+                            )
+                        elif code == "maintenance_window":
+                            msg = (
+                                "Outbound calling blocked for maintenance"
+                                + (f" ({pstate.active_holiday_name})" if pstate.active_holiday_name else "")
+                            )
+                        else:
+                            msg = f"Outbound calling blocked outside {pstate.schedule_label}"
+                        err = HeadroomError(msg)
+                        err.status_code = 422
+                        err.code = code
+                        raise err
             elif not in_trai_window(
                 now,
                 start_hhmm=self.config.platform.trai_window_start,
@@ -148,10 +192,12 @@ class CallOrchestrator:
         if bp_errors:
             raise HeadroomError("Invalid blueprint", extra={"details": bp_errors})
 
+        cid_strategy = pol.pacing.caller_id_strategy if pol is not None else "least_used"
         number_row = await asyncio.to_thread(
             self.pstore.pick_outbound_number,
             app_id=app["app_id"],
             preferred_e164=preferred_from,
+            strategy=cid_strategy,
             now=now,
         )
         if number_row is None:
@@ -177,14 +223,21 @@ class CallOrchestrator:
             exc.code = reason
             raise exc
 
-        max_duration = int(body.get("max_duration_seconds") or self.config.platform.default_max_call_seconds)
-        max_duration = max(30, min(max_duration, self.config.scaling.max_lease_lifetime_seconds))
-        active_ttl = min(self.config.scaling.max_lease_lifetime_seconds, max_duration + 180)
+        default_max_dur = pol.pacing.default_max_call_seconds if pol is not None else self.config.platform.default_max_call_seconds
+        max_lease_life = pol.scaling.max_lease_lifetime_seconds if pol is not None else self.config.scaling.max_lease_lifetime_seconds
+        prov_ttl = pol.scaling.default_provisional_ttl_seconds if pol is not None else self.config.scaling.default_provisional_ttl_seconds
+        retry_after_s = pol.scaling.retry_after_seconds if pol is not None else self.config.scaling.retry_after_seconds
+        app_cap = app.get("max_call_seconds")
+        requested_max = int(body.get("max_duration_seconds") or default_max_dur)
+        if app_cap is not None:
+            requested_max = min(requested_max, int(app_cap))
+        max_duration = max(30, min(requested_max, max_lease_life))
+        active_ttl = min(max_lease_life, max_duration + 180)
         node_order = tuple(n.id for n in self.config.nodes)
 
         reserved_slots = (
-            self.policy_manager.current.scaling.reserved_inbound_slots
-            if self.policy_manager is not None
+            pol.scaling.reserved_inbound_slots
+            if pol is not None
             else self.config.scaling.reserved_inbound_slots
         )
         outcome = await asyncio.to_thread(
@@ -195,9 +248,9 @@ class CallOrchestrator:
             external_id=external_call_id,
             active_ttl_seconds=active_ttl,
             provisional=True,
-            provisional_ttl_seconds=self.config.scaling.default_provisional_ttl_seconds,
+            provisional_ttl_seconds=prov_ttl,
             reserved_inbound_slots=reserved_slots,
-            retry_after_seconds=self.config.scaling.retry_after_seconds,
+            retry_after_seconds=retry_after_s,
             preferred_node_id=None,
             now=now,
         )
@@ -297,13 +350,29 @@ class CallOrchestrator:
         except ValueError:
             from_e164 = raw_from
 
+        pol = self.policy_manager.current if self.policy_manager is not None else None
+        xml_lang = pol.vobiz_xml.language if pol is not None else "en-IN"
+        unconf_msg = pol.vobiz_xml.unconfigured_message if pol is not None else "This number is currently not accepting incoming calls."
+        full_msg = pol.vobiz_xml.full_capacity_message if pol is not None else "All our lines are currently busy. We will call you back shortly."
+        maint_msg = (
+            (pol.kill_switches.maintenance_message or pol.vobiz_xml.maintenance_message)
+            if pol is not None
+            else "Our voice service is undergoing brief maintenance. Please call back shortly."
+        )
+
+        if pol is not None and pol.kill_switches.pause_inbound:
+            return xml_speak_and_hangup(maint_msg, language=xml_lang)
+
         num = await asyncio.to_thread(self.pstore.get_number, to_e164)
         if num is None or not num["active"] or num["direction"] not in ("inbound", "both"):
-            return xml_speak_and_hangup("This number is currently not accepting incoming calls.")
+            return xml_speak_and_hangup(unconf_msg, language=xml_lang)
 
         app = await asyncio.to_thread(self.pstore.get_app, str(num["app_id"]))
         if app is None or not app["active"] or not num.get("context_webhook_url"):
-            return xml_speak_and_hangup("This service is temporarily unavailable. Please try again later.")
+            return xml_speak_and_hangup(maint_msg, language=xml_lang)
+        app_dirs = str(app.get("allowed_directions") or "both").lower()
+        if app_dirs not in ("both", "inbound"):
+            return xml_speak_and_hangup(unconf_msg, language=xml_lang)
 
         external_hint = f"in_{vobiz_uuid}" if vobiz_uuid else f"in_{ist_date_str()}_{to_e164}_{from_e164}"
         try:
@@ -330,10 +399,11 @@ class CallOrchestrator:
 
         # Global concurrency check (Guard 1: no double-counting).
         now = utc_now()
+        max_conc_global = pol.pacing.vobiz_max_concurrent_calls if pol is not None else self.config.telephony.vobiz_max_concurrent_calls
         global_inflight, app_inflight = await asyncio.to_thread(self.pstore.inflight_counts, app_id=app["app_id"], now=now)
-        if global_inflight >= self.config.telephony.vobiz_max_concurrent_calls or app_inflight >= app["max_concurrent_calls"]:
+        if global_inflight >= max_conc_global or app_inflight >= app["max_concurrent_calls"]:
             await self._enqueue_missed_event(app, to_e164, from_e164, vobiz_uuid, reason="concurrency_limit")
-            return xml_speak_and_hangup("All our lines are currently busy. We will call you back shortly.")
+            return xml_speak_and_hangup(full_msg, language=xml_lang)
 
         raw_tools = list(ctx_resp.get("tool_webhooks") or [])
         on_complete_url = str(ctx_resp.get("on_complete_url") or app.get("default_complete_url") or "").strip()
@@ -350,8 +420,15 @@ class CallOrchestrator:
             tool_webhooks=raw_tools,
             caller_history_prompt=ctx_resp.get("caller_history"),
         )
-        max_duration = int(ctx_resp.get("max_duration_seconds") or self.config.platform.default_max_call_seconds)
-        active_ttl = min(self.config.scaling.max_lease_lifetime_seconds, max_duration + 180)
+        default_max_dur = pol.pacing.default_max_call_seconds if pol is not None else self.config.platform.default_max_call_seconds
+        max_lease_life = pol.scaling.max_lease_lifetime_seconds if pol is not None else self.config.scaling.max_lease_lifetime_seconds
+        prov_ttl = pol.scaling.default_provisional_ttl_seconds if pol is not None else self.config.scaling.default_provisional_ttl_seconds
+        reserved_in = pol.scaling.reserved_inbound_slots if pol is not None else self.config.scaling.reserved_inbound_slots
+        retry_after_s = pol.scaling.retry_after_seconds if pol is not None else self.config.scaling.retry_after_seconds
+        max_duration = int(ctx_resp.get("max_duration_seconds") or default_max_dur)
+        if app.get("max_call_seconds") is not None:
+            max_duration = min(max_duration, int(app["max_call_seconds"]))
+        active_ttl = min(max_lease_life, max_duration + 180)
         external_call_id = str(ctx_resp.get("external_call_id") or external_hint).strip()
 
         try:
@@ -370,9 +447,9 @@ class CallOrchestrator:
                 on_complete_url=on_complete_url,
                 metadata=dict(ctx_resp.get("metadata") or {}),
                 max_duration_seconds=max_duration,
-                reserved_inbound_slots=self.config.scaling.reserved_inbound_slots,
-                retry_after_seconds=self.config.scaling.retry_after_seconds,
-                provisional_ttl_seconds=self.config.scaling.default_provisional_ttl_seconds,
+                reserved_inbound_slots=reserved_in,
+                retry_after_seconds=retry_after_s,
+                provisional_ttl_seconds=prov_ttl,
                 routing_slot_ttl_seconds=self.config.platform.routing_slot_ttl_seconds,
                 active_ttl_seconds=active_ttl,
                 now=now,
@@ -380,7 +457,7 @@ class CallOrchestrator:
         except NoCapacityError:
             self.controller.request_urgent_wake()
             await self._enqueue_missed_event(app, to_e164, from_e164, vobiz_uuid, reason="no_capacity")
-            return xml_speak_and_hangup("All our lines are currently busy. We will call you back shortly.")
+            return xml_speak_and_hangup(full_msg, language=xml_lang)
 
         if needs_urgent_wake:
             self.controller.request_urgent_wake()
@@ -414,6 +491,9 @@ class CallOrchestrator:
     async def _resolve_sip_public_ip(self, node_cfg: NodeConfig | None) -> str:
         if node_cfg is None:
             return ""
+        override = await asyncio.to_thread(self.pstore.get_node_override, node_cfg.id)
+        if override and override.get("sip_public_ip"):
+            return str(override["sip_public_ip"])
         if node_cfg.sip_public_ip:
             return node_cfg.sip_public_ip
         try:

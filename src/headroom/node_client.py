@@ -175,6 +175,28 @@ class NodeClient:
         resp.raise_for_status()
         return dict(resp.json())
 
+    async def hangup_call(self, node: NodeConfig, call_id: str, *, room_name: str = "") -> dict[str, Any]:
+        encoded = quote(call_id, safe="")
+        resp = await self._unified_client_for(node).request(
+            "POST",
+            f"{node.unified_url}/internal/v1/calls/{encoded}/hangup",
+            headers=self._headers_for(node, unified=True),
+            json={"room_name": room_name},
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        return dict(resp.json())
+
+    async def list_trunks(self, node: NodeConfig) -> dict[str, Any]:
+        resp = await self._unified_client_for(node).request(
+            "GET",
+            f"{node.unified_url}/internal/v1/trunks",
+            headers=self._headers_for(node, unified=True),
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        return dict(resp.json())
+
     async def sync_trunks(
         self,
         node: NodeConfig,
