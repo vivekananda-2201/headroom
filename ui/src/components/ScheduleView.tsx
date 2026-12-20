@@ -199,7 +199,12 @@ export function ScheduleView({ overview, onRefresh, notify }: Props) {
 
       <div className="grid gap-6 lg:grid-cols-2">
         <section className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
-          <h2 className="text-sm font-semibold text-white">Service Window ({draft.timezone})</h2>
+          <div>
+            <h2 className="text-sm font-semibold text-white">VM Power Window &amp; Outer API Guard ({draft.timezone})</h2>
+            <p className="mt-0.5 text-[11px] text-slate-400">
+              Controls Voice VM warm hours and Headroom&apos;s outer API safety gate only. Collection and Marketing manage their own dialer hours in their respective Admin Panels.
+            </p>
+          </div>
           <div className="grid grid-cols-3 gap-3">
             <label className="space-y-1 text-xs text-slate-400">
               <span>Start (HH:MM)</span>
