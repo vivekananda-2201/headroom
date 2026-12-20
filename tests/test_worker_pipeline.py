@@ -226,3 +226,57 @@ def test_build_vad_clamps_min_silence_to_turn_detector_floor(monkeypatch: pytest
 
     _build_vad({"vad_min_silence": 0.35})
     assert captured["min_silence_duration"] == 0.35
+
+
+def test_build_tts_falls_back_from_legacy_voice_slug_on_lightning_v3(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict] = []
+
+    class _FakeTTS:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+
+    monkeypatch.setenv("SMALLEST_TTS_VOICE_ID", "voice_fallback123")
+    monkeypatch.setitem(sys.modules, "livekit.plugins", SimpleNamespace(smallestai=SimpleNamespace(TTS=_FakeTTS)))
+    from headroom.worker.session import _build_tts
+
+    _build_tts({"tts_model": "lightning_v3.1_pro", "tts_voice": "rohan"})
+    assert captured[-1]["voice_id"] == "voice_fallback123"
+
+    _build_tts({"tts_model": "lightning_v3.1_pro", "tts_voice": "voice_custom999"})
+    assert captured[-1]["voice_id"] == "voice_custom999"
+
+
+@pytest.mark.asyncio
+async def test_wait_and_close_session_waits_for_playout_and_sip_drain() -> None:
+    from headroom.worker.session import wait_and_close_session
+
+    events: list[str] = []
+
+    class _FakeSpeech:
+        def __init__(self) -> None:
+            self._done = False
+
+        def done(self) -> bool:
+            return self._done
+
+        async def wait_for_playout(self) -> None:
+            events.append("wait_playout")
+            self._done = True
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.current_speech = _FakeSpeech()
+            self.agent_state = "speaking"
+
+        async def aclose(self) -> None:
+            events.append("aclose")
+
+    sess = _FakeSession()
+
+    async def _fake_sleep(sec: float) -> None:
+        events.append(f"sleep:{sec}")
+        if sec == 0.15:
+            sess.agent_state = "listening"
+
+    await wait_and_close_session(sess, sip_drain_seconds=1.8, initial_grace_seconds=0.6, sleep=_fake_sleep)
+    assert events == ["sleep:0.6", "wait_playout", "sleep:0.15", "sleep:1.8", "aclose"]

@@ -415,6 +415,7 @@ def resolve_opening_text(
     }
     merged_vars.setdefault("agent_name", ident.get("agent_name") or "Assistant")
     merged_vars.setdefault("company_name", ident.get("spoken_company_name") or merged_vars.get("company_name") or "our team")
+    merged_vars.setdefault("company", merged_vars.get("company_name") or "our team")
 
     code = lang_to_code(language or vm.get("default_language"), default="en")
     by_lang = greet.get("by_language") or {}
@@ -447,6 +448,7 @@ def compile_system_prompt(
     }
     merged_vars.setdefault("agent_name", ident.get("agent_name") or "Assistant")
     merged_vars.setdefault("company_name", ident.get("spoken_company_name") or merged_vars.get("company_name") or "our company")
+    merged_vars.setdefault("company", merged_vars.get("company_name") or "our company")
 
     lang_name = code_to_lang(active_language or vm.get("default_language"), default="English")
     supported = ", ".join(str(x) for x in (vm.get("supported_languages") or [lang_name]))

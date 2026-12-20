@@ -213,16 +213,59 @@ def _build_stt(vm: dict[str, Any], *, company_name: str, agent_name: str) -> Any
 def _build_tts(vm: dict[str, Any]) -> Any:
     from livekit.plugins import smallestai
 
-    # Blueprint v2 fix: actually honor tts_voice, falling back to SMALLEST_TTS_VOICE_ID only when empty.
-    voice_id = str(vm.get("tts_voice") or "").strip() or os.getenv("SMALLEST_TTS_VOICE_ID", "").strip()
+    model = str(vm.get("tts_model") or "lightning_v3.1_pro").strip()
+    env_voice = os.getenv("SMALLEST_TTS_VOICE_ID", "").strip()
+    voice_id = str(vm.get("tts_voice") or "").strip() or env_voice
+    # SmallestAI lightning_v3* rejects legacy slug names like 'rohan' with "Invalid input data";
+    # fall back cleanly to env SMALLEST_TTS_VOICE_ID (voice_* format) when needed.
+    if model.startswith("lightning_v3") and voice_id and not voice_id.startswith("voice_") and env_voice:
+        log.warning("tts_voice %r is incompatible with %s; falling back to SMALLEST_TTS_VOICE_ID", voice_id, model)
+        voice_id = env_voice
     return smallestai.TTS(
-        model=str(vm.get("tts_model") or "lightning_v3.1_pro"),
+        model=model,
         voice_id=voice_id or None,
         speed=float(vm.get("tts_speed") or 1.0),
         language="auto",
         number_pronunciation_language=os.getenv("SMALLEST_NUMBER_LANGUAGE", "en"),
         max_buffer_flush_ms=int(vm.get("tts_max_buffer_ms") or 100),
     )
+
+
+async def wait_and_close_session(
+    sess: Any,
+    *,
+    sip_drain_seconds: float = 1.8,
+    max_wait_seconds: float = 12.0,
+    initial_grace_seconds: float = 0.6,
+    sleep: Any = asyncio.sleep,
+) -> None:
+    """Wait for active goodbye TTS playout to finish plus SIP buffer drain before closing room."""
+    if sess is None:
+        return
+    deadline = time.monotonic() + max(0.5, max_wait_seconds)
+    # Give LLM/TTS a brief moment to kick off the goodbye speech after end_call returns.
+    if initial_grace_seconds > 0:
+        await sleep(initial_grace_seconds)
+
+    while time.monotonic() < deadline:
+        speech = getattr(sess, "current_speech", None)
+        is_done = bool(speech.done()) if (speech is not None and callable(getattr(speech, "done", None))) else True
+        if speech is not None and not is_done and callable(getattr(speech, "wait_for_playout", None)):
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(speech.wait_for_playout(), timeout=remaining)
+            except Exception:
+                break
+            continue
+        agent_state = str(getattr(sess, "agent_state", "") or "").lower()
+        if agent_state in ("thinking", "speaking"):
+            await sleep(0.15)
+            continue
+        break
+
+    if sip_drain_seconds > 0:
+        await sleep(sip_drain_seconds)
+    await sess.aclose()
 
 
 def _build_vad(vm: dict[str, Any]) -> Any:
@@ -304,15 +347,13 @@ async def handle_job(ctx: Any) -> None:
     recent_audio: deque[bytes] = deque(maxlen=400)  # ~20s PCM buffer at 50ms frames for recover()
     session_ref: dict[str, Any] = {}
 
-    async def _close_after_reply(delay_seconds: float = 1.2) -> None:
+    async def _close_after_reply(sip_drain_seconds: float = 1.8) -> None:
         if state.closing:
             return
         state.closing = True
         try:
-            await asyncio.sleep(delay_seconds)
             sess = session_ref.get("session")
-            if sess is not None:
-                await sess.aclose()
+            await wait_and_close_session(sess, sip_drain_seconds=sip_drain_seconds)
         except Exception:
             log.warning("Error during close_after_reply for %s", call_id)
 
@@ -324,7 +365,7 @@ async def handle_job(ctx: Any) -> None:
         log.info("Language switched for %s -> %s (%s)", call_id, new_name, new_code)
 
     async def _on_mark_finished() -> None:
-        asyncio.create_task(_close_after_reply(1.5))
+        asyncio.create_task(_close_after_reply(1.8))
 
     class HeadroomVoiceAgent(Agent):
         def __init__(self, instructions: str, tools: list[Any]) -> None:
@@ -449,7 +490,7 @@ async def handle_job(ctx: Any) -> None:
                     state.outcome = state.outcome or "CALLER_AWAY"
                     state.finished = True
                     await session.generate_reply(instructions=FINAL_GOODBYE_DIRECTIVE)
-                    await _close_after_reply(1.5)
+                    await _close_after_reply(1.8)
 
             asyncio.create_task(_check_away())
 
