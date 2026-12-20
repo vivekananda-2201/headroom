@@ -228,9 +228,11 @@ def _build_tts(vm: dict[str, Any]) -> Any:
 def _build_vad(vm: dict[str, Any]) -> Any:
     from livekit.plugins import silero
 
+    # livekit-agents TurnDetector enforces min_silence_duration >= 0.25s.
+    min_silence = max(0.25, float(vm.get("vad_min_silence") or 0.30))
     return silero.VAD.load(
         min_speech_duration=float(vm.get("vad_min_speech") or 0.25),
-        min_silence_duration=float(vm.get("vad_min_silence") or 0.30),
+        min_silence_duration=min_silence,
         activation_threshold=float(vm.get("vad_threshold") or 0.80),
         force_cpu=True,
     )

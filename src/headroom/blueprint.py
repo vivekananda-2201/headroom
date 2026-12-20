@@ -254,6 +254,11 @@ def normalize_blueprint(
         vm["supported_languages"] = [str(vm.get("default_language") or "English"), "English"]
     if not isinstance(vm.get("stt_keywords"), list):
         vm["stt_keywords"] = []
+    # livekit-agents TurnDetector requires min_silence_duration >= 0.25s.
+    try:
+        vm["vad_min_silence"] = max(0.25, float(vm.get("vad_min_silence") or 0.30))
+    except (TypeError, ValueError):
+        vm["vad_min_silence"] = 0.30
 
     ver_src = dict(src.get("verification") or {})
     verification = {

@@ -207,3 +207,22 @@ async def test_verify_caller_note_and_capture_field_single_and_batch(monkeypatch
 
     empty_out = json.loads(await by_name["capture_field"].fn({}))
     assert empty_out["ok"] is False
+
+
+def test_build_vad_clamps_min_silence_to_turn_detector_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict = {}
+
+    class _FakeVAD:
+        @staticmethod
+        def load(**kwargs):
+            captured.update(kwargs)
+            return kwargs
+
+    monkeypatch.setitem(sys.modules, "livekit.plugins", SimpleNamespace(silero=SimpleNamespace(VAD=_FakeVAD)))
+    from headroom.worker.session import _build_vad
+
+    _build_vad({"vad_min_silence": 0.22, "vad_min_speech": 0.25, "vad_threshold": 0.80})
+    assert captured["min_silence_duration"] == 0.25
+
+    _build_vad({"vad_min_silence": 0.35})
+    assert captured["min_silence_duration"] == 0.35
