@@ -230,3 +230,58 @@ class QualificationTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await run_probe(cfg.qualification, cfg.nodes[0], 4, "media")
             self.assertEqual(seen_timeouts, [185])
+
+    async def test_test_token_and_ca_file_env_excluded_from_identity_and_passed_to_runner(self) -> None:
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_node = {
+                "id": "voice-01",
+                "host": "127.0.0.1",
+                "port": 5097,
+                "scheme": "http",
+                "token_env": "PRIMARY_NODE_TOKEN",
+                "ca_file_env": "PRIMARY_NODE_CA",
+                "test_endpoint": "http://127.0.0.1:5093",
+                "provider": {"type": "static"},
+            }
+            qual_block = {"runner": [sys.executable, "-c", "pass"], "report_dir": str(root / "reports")}
+            p1 = write_test_config(root / "c1.yaml", {"qualification": qual_block, "nodes": [base_node]})
+            p2 = write_test_config(
+                root / "c2.yaml",
+                {
+                    "qualification": qual_block,
+                    "nodes": [
+                        {
+                            **base_node,
+                            "test_token_env": "QUAL_TOKEN",
+                            "test_ca_file_env": "QUAL_CA",
+                        }
+                    ]
+                },
+            )
+            c1, c2 = Config.read(p1), Config.read(p2)
+            self.assertEqual(c1.nodes[0].identity_hash(), c2.nodes[0].identity_hash())
+
+            seen_cmd: list[str] = []
+
+            class DummyProcess:
+                returncode = 0
+
+                async def communicate(self):
+                    return (
+                        b'{"requested": 2, "admitted": 2, "completed": 2, "expected_turns": 4, '
+                        b'"audible_replies": 4, "disconnects": 0, "p95_reply_ms": 800.0, '
+                        b'"cpu_fraction": 0.3, "memory_fraction": 0.2, "transcoded_both_directions": true}',
+                        b"",
+                    )
+
+            async def fake_exec(*cmd, **kwargs):
+                seen_cmd.extend(cmd)
+                return DummyProcess()
+
+            with patch("headroom.qualification.asyncio.create_subprocess_exec", fake_exec):
+                await run_probe(c2.qualification, c2.nodes[0], 2, "admission")
+            self.assertEqual(seen_cmd[seen_cmd.index("--token-env") + 1], "QUAL_TOKEN")
+            self.assertEqual(seen_cmd[seen_cmd.index("--ca-file-env") + 1], "QUAL_CA")

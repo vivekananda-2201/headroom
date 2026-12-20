@@ -271,13 +271,39 @@ class HeadroomNodeService:
             return False
 
     def active_calls_count(self) -> int:
-        return sum(1 for j in self.jobs.values() if j.get("active"))
+        return len({str(j["call_id"]) for j in self.jobs.values() if j.get("active")})
+
+    async def _reconcile_active_jobs(self) -> None:
+        if self._lk is None:
+            return
+        seen: set[str] = set()
+        live_jobs: list[dict[str, Any]] = []
+        for job in self.jobs.values():
+            cid = str(job.get("call_id") or "")
+            if cid and cid not in seen and job.get("active") and job.get("status") != "dialing":
+                seen.add(cid)
+                live_jobs.append(job)
+        if not live_jobs:
+            return
+        from livekit import api
+
+        try:
+            res = await self._lk.room.list_rooms(api.ListRoomsRequest())
+            live_names = {r.name for r in res.rooms}
+        except Exception:
+            return
+        for job in live_jobs:
+            if job["room_name"] not in live_names:
+                job["active"] = False
+                job["status"] = "completed"
+                self.call_rooms.pop(str(job["call_id"]), None)
 
     async def handle_ready(self, request: web.Request) -> web.Response:
         self._check_auth(request)
         usable = await self._worker_alive()
         if not self.sip_public_ip and self._http is not None:
             self.sip_public_ip = await _fetch_gce_external_ip(self._http)
+        await self._reconcile_active_jobs()
         active = self.active_calls_count()
         metrics = self._telemetry.sample()
         return web.json_response(

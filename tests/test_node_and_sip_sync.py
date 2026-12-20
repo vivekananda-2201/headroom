@@ -299,3 +299,54 @@ async def test_outbound_trunk_sync_updates_when_credentials_drift(monkeypatch: p
     updated_info = lk.sip.update_outbound_trunk.call_args.args[1]
     assert updated_info.auth_username == "new_user"
     assert updated_info.auth_password == "new_password"
+
+
+@pytest.mark.asyncio
+async def test_active_calls_deduped_and_reconciles_vanished_rooms_without_racing_dialing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Obj:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    fake_api = SimpleNamespace(ListRoomsRequest=lambda **kw: _Obj(**kw))
+    monkeypatch.setitem(sys.modules, "livekit", SimpleNamespace(api=fake_api))
+    monkeypatch.setitem(sys.modules, "livekit.api", fake_api)
+
+    lk = MagicMock()
+    lk.room.list_rooms = AsyncMock(return_value=_Obj(rooms=[]))
+
+    svc = HeadroomNodeService(
+        token="node-test-token-1234567890",
+        worker_port=8085,
+        lk_api=lk,
+    )
+    svc._worker_alive = AsyncMock(return_value=True)
+    svc.sip_public_ip = "203.0.113.10"
+
+    # Two dict aliases pointing at the same call must count as 1 active call (not 2).
+    dialing_job = {"call_id": "hrc_dial", "room_name": "hrc-out-hrc_dial", "active": True, "status": "dialing"}
+    done_job = {"call_id": "hrc_done", "room_name": "hrc-out-hrc_done", "active": True, "status": "answered"}
+    svc.jobs["att_dial"] = dialing_job
+    svc.jobs["hrc_dial"] = dialing_job
+    svc.jobs["att_done"] = done_job
+    svc.jobs["hrc_done"] = done_job
+    svc.call_rooms["hrc_dial"] = ("hrc-out-hrc_dial", "sip-hrc_dial")
+    svc.call_rooms["hrc_done"] = ("hrc-out-hrc_done", "sip-hrc_done")
+
+    assert svc.active_calls_count() == 2
+
+    from aiohttp.test_utils import make_mocked_request
+    import json
+
+    req = make_mocked_request("GET", "/internal/v1/ready", headers={"Authorization": "Bearer node-test-token-1234567890"})
+    resp = await svc.handle_ready(req)
+    body = json.loads(resp.text)
+
+    # Vanished answered call cleared; still-dialing call preserved!
+    assert body["active_calls"] == 1
+    assert body["tasks"] == 1
+    assert done_job["active"] is False and done_job["status"] == "completed"
+    assert "hrc_done" not in svc.call_rooms
+    assert dialing_job["active"] is True and dialing_job["status"] == "dialing"
+    assert "hrc_dial" in svc.call_rooms

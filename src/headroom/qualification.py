@@ -130,7 +130,7 @@ async def run_probe(limits: QualificationConfig, node: NodeConfig, count: int, p
         "--endpoint",
         node.test_endpoint,
         "--token-env",
-        node.token_env or "",
+        node.effective_test_token_env or "",
         "--calls",
         str(count),
         "--phase",
@@ -142,6 +142,8 @@ async def run_probe(limits: QualificationConfig, node: NodeConfig, count: int, p
         "--reports",
         str(limits.report_dir),
     ]
+    if node.effective_test_ca_file_env:
+        cmd.extend(["--ca-file-env", node.effective_test_ca_file_env])
     process = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,

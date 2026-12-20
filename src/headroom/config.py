@@ -223,6 +223,8 @@ class NodeConfig:
     unified_node_token_env: str | None = None
     unified_node_ca_file_env: str | None = None
     sip_public_ip: str | None = None
+    test_token_env: str | None = None
+    test_ca_file_env: str | None = None
 
     @property
     def url(self) -> str:
@@ -241,6 +243,14 @@ class NodeConfig:
     @property
     def unified_ca_file_env(self) -> str | None:
         return self.unified_node_ca_file_env or self.ca_file_env
+
+    @property
+    def effective_test_token_env(self) -> str | None:
+        return self.test_token_env or self.token_env
+
+    @property
+    def effective_test_ca_file_env(self) -> str | None:
+        return self.test_ca_file_env or self.ca_file_env
 
     @property
     def lease_url(self) -> str:
@@ -483,6 +493,8 @@ def _parse_nodes(raw_nodes: Any) -> tuple[NodeConfig, ...]:
         unified_token_env = str(row["unified_node_token_env"]).strip() if row.get("unified_node_token_env") else None
         unified_ca_file_env = str(row["unified_node_ca_file_env"]).strip() if row.get("unified_node_ca_file_env") else None
         sip_public_ip = str(row["sip_public_ip"]).strip() if row.get("sip_public_ip") else None
+        test_token_env = str(row["test_token_env"]).strip() if row.get("test_token_env") else None
+        test_ca_file_env = str(row["test_ca_file_env"]).strip() if row.get("test_ca_file_env") else None
 
         provider = validate_provider_spec(node_id, row.get("provider"))
         if provider.identity in seen_providers:
@@ -510,6 +522,8 @@ def _parse_nodes(raw_nodes: Any) -> tuple[NodeConfig, ...]:
                 unified_node_token_env=unified_token_env,
                 unified_node_ca_file_env=unified_ca_file_env,
                 sip_public_ip=sip_public_ip,
+                test_token_env=test_token_env,
+                test_ca_file_env=test_ca_file_env,
             )
         )
     return tuple(nodes)
