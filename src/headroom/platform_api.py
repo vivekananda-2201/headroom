@@ -380,7 +380,7 @@ def register_platform_routes(
             outcome=str(body.get("outcome") or ""),
             failure_reason=str(body.get("failure_reason") or ""),
             duration_seconds=int(body.get("duration_seconds") or 0),
-            language=str(body.get("language") or "English"),
+            language=str(body.get("language") or ""),
             extracted_data=dict(body.get("extracted_data") or {}),
             turns=list(body.get("turns") or []),
             usage=dict(body.get("usage") or {}),

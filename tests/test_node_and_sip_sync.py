@@ -102,3 +102,200 @@ async def test_node_autodiscovers_headroom_outbound_trunk_on_start(monkeypatch: 
     await svc.start()
     assert svc.outbound_trunk_id == "ST_HR_OUT"
     await svc.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc_attrs", "expected_status"),
+    [
+        ({"msg": "auth-failed: SIP 401 unauthorized", "code": "unauthenticated"}, "failed"),
+        ({"msg": "SIP call rejected", "sip_status_code": 486}, "busy"),
+        ({"msg": "SIP temporarily unavailable", "metadata": {"sip_status_code": "480"}}, "no_answer"),
+    ],
+)
+async def test_dispatch_pre_answer_failure_reports_zero_duration_and_skips_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_attrs: dict,
+    expected_status: str,
+) -> None:
+    import asyncio
+    import json
+
+    class _Obj:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    class _SipErr(Exception):
+        def __init__(self, msg: str, **kw):
+            super().__init__(msg)
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    fake_api = SimpleNamespace(
+        CreateRoomRequest=lambda **kw: _Obj(**kw),
+        DeleteRoomRequest=lambda **kw: _Obj(**kw),
+        CreateAgentDispatchRequest=lambda **kw: _Obj(**kw),
+        CreateSIPParticipantRequest=lambda **kw: _Obj(**kw),
+    )
+    monkeypatch.setitem(sys.modules, "livekit", SimpleNamespace(api=fake_api))
+    monkeypatch.setitem(sys.modules, "livekit.api", fake_api)
+
+    lk = MagicMock()
+    lk.room.create_room = AsyncMock()
+    lk.room.delete_room = AsyncMock()
+    lk.agent_dispatch.create_dispatch = AsyncMock()
+    lk.sip.create_sip_participant = AsyncMock(side_effect=_SipErr(**exc_attrs))
+    lk.aclose = AsyncMock()
+
+    callbacks: list[dict] = []
+
+    def _primary_handler(req: httpx.Request) -> httpx.Response:
+        callbacks.append({"url": str(req.url), "auth": req.headers.get("Authorization"), "body": json.loads(req.content)})
+        return httpx.Response(200, json={"ok": True})
+
+    primary_http = httpx.AsyncClient(transport=httpx.MockTransport(_primary_handler))
+    node_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, text="ok")))
+    svc = HeadroomNodeService(
+        token="super-secret-node-token-1234",
+        outbound_trunk_id="ST_HR_OUT",
+        primary_internal_url="https://10.0.0.1:8091",
+        worker_token="worker-secret-token-1234",
+        lk_api=lk,
+        http_client=node_http,
+        primary_http_client=primary_http,
+    )
+
+    async with TestClient(TestServer(create_node_app(svc))) as client:
+        resp = await client.post(
+            "/internal/v1/jobs",
+            headers={"Authorization": "Bearer super-secret-node-token-1234"},
+            json={
+                "call_id": "hrc_fail_1",
+                "attempt_id": "att_fail_1",
+                "from_number": "+918000000001",
+                "to_number": "+919000000002",
+            },
+        )
+        assert resp.status == 202
+        body = await resp.json()
+        assert body["status"] == "dialing"
+
+        await asyncio.gather(*list(svc._dial_tasks))
+
+        sip_req = lk.sip.create_sip_participant.call_args.args[0]
+        assert sip_req.wait_until_answered is True
+        lk.agent_dispatch.create_dispatch.assert_not_called()
+        lk.room.delete_room.assert_awaited_once()
+        assert svc.jobs["att_fail_1"]["active"] is False
+        assert svc.jobs["att_fail_1"]["status"] == expected_status
+        assert len(callbacks) == 1
+        cb = callbacks[0]
+        assert cb["url"] == "https://10.0.0.1:8091/internal/v1/worker/calls/hrc_fail_1/complete"
+        assert cb["auth"] == "Bearer worker-secret-token-1234"
+        assert cb["body"]["status"] == expected_status
+        assert cb["body"]["duration_seconds"] == 0
+        assert cb["body"]["turns"] == []
+        assert cb["body"]["usage"] == {}
+    await primary_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_waits_for_answer_before_launching_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    class _Obj:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    fake_api = SimpleNamespace(
+        CreateRoomRequest=lambda **kw: _Obj(**kw),
+        DeleteRoomRequest=lambda **kw: _Obj(**kw),
+        CreateAgentDispatchRequest=lambda **kw: _Obj(**kw),
+        CreateSIPParticipantRequest=lambda **kw: _Obj(**kw),
+    )
+    monkeypatch.setitem(sys.modules, "livekit", SimpleNamespace(api=fake_api))
+    monkeypatch.setitem(sys.modules, "livekit.api", fake_api)
+
+    order: list[str] = []
+    lk = MagicMock()
+    lk.room.create_room = AsyncMock(side_effect=lambda req: order.append("create_room"))
+    lk.sip.create_sip_participant = AsyncMock(side_effect=lambda req: order.append(f"sip_dial:{req.wait_until_answered}"))
+    lk.agent_dispatch.create_dispatch = AsyncMock(side_effect=lambda req: order.append(f"dispatch:{req.agent_name}"))
+    lk.aclose = AsyncMock()
+
+    primary_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"ok": True})))
+    node_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, text="ok")))
+    svc = HeadroomNodeService(
+        token="super-secret-node-token-1234",
+        outbound_trunk_id="ST_HR_OUT",
+        primary_internal_url="https://10.0.0.1:8091",
+        worker_token="worker-secret-token-1234",
+        lk_api=lk,
+        http_client=node_http,
+        primary_http_client=primary_http,
+    )
+
+    async with TestClient(TestServer(create_node_app(svc))) as client:
+        resp = await client.post(
+            "/internal/v1/jobs",
+            headers={"Authorization": "Bearer super-secret-node-token-1234"},
+            json={
+                "call_id": "hrc_ok_1",
+                "attempt_id": "att_ok_1",
+                "from_number": "+918000000001",
+                "to_number": "+919000000002",
+            },
+        )
+        assert resp.status == 202
+        await asyncio.gather(*list(svc._dial_tasks))
+        assert order == ["create_room", "sip_dial:True", "dispatch:headroom-voice"]
+        assert svc.jobs["att_ok_1"]["status"] == "answered"
+    await primary_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_outbound_trunk_sync_updates_when_credentials_drift(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Obj:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    fake_api = SimpleNamespace(
+        ListSIPInboundTrunkRequest=lambda **kw: _Obj(**kw),
+        ListSIPOutboundTrunkRequest=lambda **kw: _Obj(**kw),
+        ListSIPDispatchRuleRequest=lambda **kw: _Obj(**kw),
+        SIPInboundTrunkInfo=lambda **kw: _Obj(**kw),
+        SIPOutboundTrunkInfo=lambda **kw: _Obj(**kw),
+        SIPDispatchRule=lambda **kw: _Obj(**kw),
+        SIPDispatchRuleIndividual=lambda **kw: _Obj(**kw),
+        RoomConfiguration=lambda **kw: _Obj(**kw),
+        RoomAgentDispatch=lambda **kw: _Obj(**kw),
+        SIPDispatchRuleInfo=lambda **kw: _Obj(**kw),
+    )
+    monkeypatch.setitem(sys.modules, "livekit", SimpleNamespace(api=fake_api))
+    monkeypatch.setitem(sys.modules, "livekit.api", fake_api)
+
+    lk = MagicMock()
+    existing_out = _Obj(
+        sip_trunk_id="ST_HR_OUT",
+        name="headroom-outbound-sip",
+        address="sip.example.net",
+        numbers=["+918000000001"],
+        auth_username="old_user",
+        auth_password="old_password",
+    )
+    lk.sip.list_outbound_trunk = AsyncMock(return_value=_Obj(items=[existing_out]))
+    lk.sip.update_outbound_trunk = AsyncMock()
+
+    from headroom.node.sip_sync import HeadroomSipManager
+
+    mgr = HeadroomSipManager(lk)
+    await mgr._ensure_outbound_trunk(
+        numbers=["+918000000001"],
+        address="sip.example.net",
+        username="new_user",
+        password="new_password",
+    )
+    lk.sip.update_outbound_trunk.assert_awaited_once()
+    updated_info = lk.sip.update_outbound_trunk.call_args.args[1]
+    assert updated_info.auth_username == "new_user"
+    assert updated_info.auth_password == "new_password"

@@ -129,6 +129,33 @@ async def _fetch_gce_external_ip(client: httpx.AsyncClient) -> str:
     return ""
 
 
+def classify_sip_failure(exc: Exception) -> tuple[str, str]:
+    """Map SIP/Twirp exceptions from create_sip_participant into terminal call status + reason."""
+    reason = str(exc)[:300]
+    sip_code_raw = getattr(exc, "sip_status_code", None)
+    if sip_code_raw is None:
+        meta = getattr(exc, "metadata", None)
+        if isinstance(meta, dict):
+            sip_code_raw = meta.get("sip_status_code")
+    sip_code: int | None = None
+    if sip_code_raw is not None:
+        try:
+            sip_code = int(str(sip_code_raw).strip())
+        except ValueError:
+            sip_code = None
+    if sip_code is not None and sip_code in _SIP_CODE_STATUS:
+        return _SIP_CODE_STATUS[sip_code], reason
+    low = reason.lower()
+    if any(tok in low for tok in ("486", "600", "busy")):
+        return "busy", reason
+    if any(tok in low for tok in ("408", "480", "487", "no-answer", "no_answer", "request timeout", "temporarily unavailable", "canceled", "cancelled")):
+        return "no_answer", reason
+    twirp_code = str(getattr(exc, "code", "") or "").lower()
+    if twirp_code in _NON_RETRYABLE_TWIRP:
+        return "failed", reason
+    return "failed", reason
+
+
 class HeadroomNodeService:
     """Generic LiveKit + SIP control bridge with zero product-specific logic."""
 
@@ -144,8 +171,12 @@ class HeadroomNodeService:
         outbound_address: str = "",
         outbound_username: str = "",
         outbound_password: str = "",
+        primary_internal_url: str = "",
+        worker_token: str = "",
+        primary_ca_file: str = "",
         lk_api: Any | None = None,
         http_client: httpx.AsyncClient | None = None,
+        primary_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         if len(token.strip()) < 16:
             raise ValueError("HEADROOM_NODE_TOKEN must contain at least 16 characters")
@@ -158,6 +189,9 @@ class HeadroomNodeService:
         self.outbound_address = outbound_address.strip()
         self.outbound_username = outbound_username.strip()
         self.outbound_password = outbound_password
+        self.primary_internal_url = primary_internal_url.strip().rstrip("/")
+        self.worker_token = worker_token.strip()
+        self.primary_ca_file = primary_ca_file.strip()
         self.boot_id = uuid.uuid4().hex
         self.draining = False
         self.jobs: dict[str, dict[str, Any]] = {}
@@ -166,10 +200,20 @@ class HeadroomNodeService:
         self._telemetry = _HostTelemetry()
         self._lk = lk_api
         self._http = http_client
+        self._primary_http = primary_http_client
+        self._owns_primary_http = primary_http_client is None
+        self._dial_tasks: set[asyncio.Task[Any]] = set()
 
     async def start(self) -> None:
         if self._http is None:
             self._http = httpx.AsyncClient(timeout=6.0)
+        if self._primary_http is None and self.primary_internal_url and self.worker_token:
+            self._primary_http = httpx.AsyncClient(
+                timeout=12.0,
+                verify=(self.primary_ca_file or True),
+                headers={"Authorization": f"Bearer {self.worker_token}"},
+            )
+            self._owns_primary_http = True
         if self._lk is None:
             from livekit import api
 
@@ -200,6 +244,13 @@ class HeadroomNodeService:
         return ""
 
     async def stop(self) -> None:
+        tasks = list(self._dial_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self._primary_http is not None and self._owns_primary_http:
+            await self._primary_http.aclose()
         if self._http is not None:
             await self._http.aclose()
         if self._lk is not None:
@@ -312,10 +363,87 @@ class HeadroomNodeService:
         self.draining = bool(body.get("drain", True))
         return web.json_response({"draining": self.draining, "active_calls": self.active_calls_count()})
 
-    async def handle_dispatch_job(self, request: web.Request) -> web.Response:
-        self._check_auth(request)
+    async def _report_call_failure(self, call_id: str, *, status: str, reason: str) -> bool:
+        """Report pre-answer SIP/dispatch failure to Primary VM so lease releases with ₹0 billing."""
+        if not self.primary_internal_url or not self.worker_token or self._primary_http is None:
+            log.warning("Cannot report pre-answer %s for %s: Primary callback not configured", status, call_id)
+            return False
+        url = f"{self.primary_internal_url}/internal/v1/worker/calls/{call_id}/complete"
+        payload = {
+            "status": status,
+            "outcome": status.upper(),
+            "failure_reason": reason[:300],
+            "duration_seconds": 0,
+            "language": "",
+            "extracted_data": {},
+            "turns": [],
+            "usage": {},
+            "latency": {},
+            "recording_ref": None,
+        }
+        headers = {"Authorization": f"Bearer {self.worker_token}"}
+        for attempt in range(2):
+            try:
+                resp = await self._primary_http.post(url, json=payload, headers=headers, timeout=12.0)
+                if resp.is_success:
+                    log.info("Reported pre-answer %s for %s to Primary VM", status, call_id)
+                    return True
+                log.warning("Primary callback for %s returned HTTP %d (attempt %d)", call_id, resp.status_code, attempt + 1)
+            except Exception as exc:
+                log.warning("Primary callback error for %s (attempt %d): %s", call_id, attempt + 1, exc)
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+        return False
+
+    async def _dial_and_dispatch(
+        self,
+        *,
+        call_id: str,
+        attempt_id: str,
+        from_number: str,
+        to_number: str,
+        agent_name: str,
+        metadata: str,
+        room_name: str,
+        sip_identity: str,
+    ) -> None:
         from livekit import api
 
+        assert self._lk is not None
+        job = self.jobs[attempt_id]
+        try:
+            await self._lk.room.create_room(api.CreateRoomRequest(name=room_name, empty_timeout=60))
+            sip_req = api.CreateSIPParticipantRequest(
+                sip_trunk_id=self.outbound_trunk_id,
+                sip_call_to=to_number,
+                sip_number=from_number,
+                room_name=room_name,
+                participant_identity=sip_identity,
+                participant_name=to_number,
+                play_dialtone=False,
+                wait_until_answered=True,
+            )
+            await self._lk.sip.create_sip_participant(sip_req)
+            job["status"] = "answered"
+            await self._lk.agent_dispatch.create_dispatch(
+                api.CreateAgentDispatchRequest(agent_name=agent_name, room=room_name, metadata=metadata)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            status, reason = classify_sip_failure(exc)
+            log.warning("Outbound dial/dispatch failed for %s (%s): %s", call_id, status, reason)
+            job["active"] = False
+            job["status"] = status
+            self.call_rooms.pop(call_id, None)
+            try:
+                await self._lk.room.delete_room(api.DeleteRoomRequest(room=room_name))
+            except Exception:
+                pass
+            await self._report_call_failure(call_id, status=status, reason=reason)
+
+    async def handle_dispatch_job(self, request: web.Request) -> web.Response:
+        self._check_auth(request)
         body = await request.json()
         call_id = str(body.get("call_id") or "").strip()
         attempt_id = str(body.get("attempt_id") or call_id).strip()
@@ -338,40 +466,21 @@ class HeadroomNodeService:
         self.jobs[call_id] = self.jobs[attempt_id]
         self.call_rooms[call_id] = (room_name, sip_identity)
 
-        try:
-            await self._lk.room.create_room(api.CreateRoomRequest(name=room_name, empty_timeout=60))
-            await self._lk.agent_dispatch.create_dispatch(
-                api.CreateAgentDispatchRequest(agent_name=agent_name, room=room_name, metadata=metadata)
-            )
-            sip_req = api.CreateSIPParticipantRequest(
-                sip_trunk_id=self.outbound_trunk_id,
-                sip_call_to=to_number,
-                sip_number=from_number,
+        task = asyncio.create_task(
+            self._dial_and_dispatch(
+                call_id=call_id,
+                attempt_id=attempt_id,
+                from_number=from_number,
+                to_number=to_number,
+                agent_name=agent_name,
+                metadata=metadata,
                 room_name=room_name,
-                participant_identity=sip_identity,
-                participant_name=to_number,
-                play_dialtone=False,
-                wait_until_answered=False,
+                sip_identity=sip_identity,
             )
-            await self._lk.sip.create_sip_participant(sip_req)
-            self.jobs[attempt_id]["status"] = "ringing"
-            return web.json_response({"status": "dialing", "room_name": room_name, "attempt_id": attempt_id})
-        except Exception as exc:
-            sip_code = getattr(exc, "sip_status_code", None)
-            twirp_code = str(getattr(exc, "code", "") or "").lower()
-            if sip_code in _SIP_CODE_STATUS:
-                status = _SIP_CODE_STATUS[int(sip_code)]
-            elif twirp_code in _NON_RETRYABLE_TWIRP:
-                status = "failed"
-            else:
-                status = "failed"
-            self.jobs[attempt_id]["active"] = False
-            self.jobs[attempt_id]["status"] = status
-            try:
-                await self._lk.room.delete_room(api.DeleteRoomRequest(room=room_name))
-            except Exception:
-                pass
-            return web.json_response({"status": status, "reason": str(exc)[:300], "room_name": room_name})
+        )
+        self._dial_tasks.add(task)
+        task.add_done_callback(self._dial_tasks.discard)
+        return web.json_response({"status": "dialing", "room_name": room_name, "attempt_id": attempt_id}, status=202)
 
     async def handle_job_status(self, request: web.Request) -> web.Response:
         self._check_auth(request)
@@ -379,8 +488,8 @@ class HeadroomNodeService:
         job = self.jobs.get(key)
         if job is None:
             return web.json_response({"active": False, "status": "unknown"}, status=404)
-        # Double-check room existence on LiveKit when marked active.
-        if job.get("active") and self._lk is not None:
+        # Double-check room existence on LiveKit only after room creation/answer (not mid-setup).
+        if job.get("active") and job.get("status") != "dialing" and self._lk is not None:
             from livekit import api
 
             try:
@@ -476,6 +585,9 @@ def main() -> None:
         outbound_address=os.getenv("VOBIZ_OUTBOUND_SIP_DOMAIN", ""),
         outbound_username=os.getenv("VOBIZ_USERNAME", ""),
         outbound_password=os.getenv("VOBIZ_PASSWORD", ""),
+        primary_internal_url=os.getenv("HEADROOM_PRIMARY_INTERNAL_URL", ""),
+        worker_token=os.getenv("HEADROOM_WORKER_TOKEN", ""),
+        primary_ca_file=os.getenv("HEADROOM_PRIMARY_CA_FILE", ""),
     )
     ssl_ctx: ssl.SSLContext | None = None
     cert_file = os.getenv("HEADROOM_NODE_TLS_CERT", "").strip()

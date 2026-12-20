@@ -145,7 +145,12 @@ class HeadroomSipManager:
             auth_password=password,
         )
         if match is not None:
-            if set(match.numbers) != set(numbers) or match.address != address:
+            if (
+                set(match.numbers) != set(numbers)
+                or match.address != address
+                or match.auth_username != username
+                or match.auth_password != password
+            ):
                 info.sip_trunk_id = match.sip_trunk_id
                 await self._lk.sip.update_outbound_trunk(match.sip_trunk_id, info)
             return str(match.sip_trunk_id)

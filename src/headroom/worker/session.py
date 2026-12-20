@@ -281,6 +281,41 @@ def _build_vad(vm: dict[str, Any]) -> Any:
     )
 
 
+def is_sip_participant(part: Any) -> bool:
+    """Return True when a LiveKit RemoteParticipant represents a SIP telephony leg."""
+    identity = str(getattr(part, "identity", "") or "").lower()
+    if identity.startswith(("sip-", "sip_")):
+        return True
+    attrs = getattr(part, "attributes", None) or {}
+    if isinstance(attrs, dict) and any(str(k).startswith("sip.") for k in attrs):
+        return True
+    kind = getattr(part, "kind", None)
+    if kind == 3 or str(kind or "").upper().endswith("SIP"):
+        return True
+    return False
+
+
+async def wait_for_sip_participant(
+    room: Any,
+    *,
+    timeout_seconds: float = 5.0,
+    poll_interval: float = 0.2,
+    sleep: Any = asyncio.sleep,
+) -> Any | None:
+    """Wait briefly for a SIP remote participant to appear before starting an outbound voice session."""
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while True:
+        parts = getattr(room, "remote_participants", None) or {}
+        values = parts.values() if isinstance(parts, dict) else parts
+        for part in values:
+            if is_sip_participant(part):
+                return part
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        await sleep(min(poll_interval, remaining))
+
+
 async def handle_job(ctx: Any) -> None:
     """LiveKit worker entrypoint for all unified Blueprint v2 calls."""
     from livekit.agents import Agent, AgentSession
@@ -288,8 +323,6 @@ async def handle_job(ctx: Any) -> None:
 
     await ctx.connect()
     control = WorkerControlClient.from_env()
-    call_start_wall = time.time()
-    call_start_mono = time.monotonic()
 
     try:
         call_id_hint, slot_hint = extract_claim_hints(
@@ -311,8 +344,43 @@ async def handle_job(ctx: Any) -> None:
         return
 
     call_id = str(bundle["call_id"])
+    direction = str(bundle.get("direction") or "inbound")
     bp = dict(bundle["blueprint"])
     vm = dict(bp.get("voice_and_model") or {})
+    default_lang = str(vm.get("default_language") or "English")
+
+    # Belt-and-suspenders guard: never mark answered, play greeting TTS, or start duration clock
+    # on outbound calls unless a SIP participant is actually present in the room.
+    if direction == "outbound":
+        sip_part = await wait_for_sip_participant(ctx.room, timeout_seconds=5.0)
+        if sip_part is None:
+            log.warning("Aborting outbound call %s: no SIP participant joined room %s", call_id, ctx.room.name)
+            try:
+                await control.complete_call(
+                    call_id,
+                    {
+                        "status": "failed",
+                        "outcome": "FAILED",
+                        "failure_reason": "no_sip_participant_joined",
+                        "duration_seconds": 0,
+                        "language": default_lang,
+                        "extracted_data": {},
+                        "turns": [],
+                        "usage": {},
+                        "latency": {},
+                        "recording_ref": None,
+                    },
+                )
+            finally:
+                await control.close()
+                try:
+                    await ctx.delete_room()
+                except Exception:
+                    pass
+            return
+
+    call_start_wall = time.time()
+    call_start_mono = time.monotonic()
     ident = dict(bp.get("identity") or {})
     labels = dict(bp.get("labels") or {})
     orch = dict(bp.get("orchestration") or {})
@@ -322,7 +390,6 @@ async def handle_job(ctx: Any) -> None:
 
     caller_label = str(labels.get("caller_label") or "Customer")
     agent_label = str(labels.get("agent_label") or ident.get("agent_name") or "Assistant")
-    default_lang = str(vm.get("default_language") or "English")
     default_code = lang_to_code(default_lang, default="en")
     entity_words = {
         *[str(w) for w in (vm.get("stt_keywords") or [])],
@@ -332,7 +399,7 @@ async def handle_job(ctx: Any) -> None:
 
     state = CallRuntimeState(
         call_id=call_id,
-        direction=str(bundle.get("direction") or "inbound"),
+        direction=direction,
         language_code=default_code,
         language_name=code_to_lang(default_code),
         supported_languages=list(vm.get("supported_languages") or [default_lang]),

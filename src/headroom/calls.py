@@ -599,6 +599,7 @@ class CallOrchestrator:
         rec_url = self.recordings.signed_url(app["webhook_secret"], call_id, final_rec) if app else ""
         target_url = str(call.get("on_complete_url") or (app.get("default_complete_url") if app else "") or "").strip()
 
+        final_lang = language or str(call.get("language") or "English")
         merged_ext = {**dict(call.get("extracted_data") or {}), **dict(extracted_data or {})}
         webhook_payload = {
             "event": "call.completed",
@@ -612,7 +613,7 @@ class CallOrchestrator:
             "to_number": call["to_number"],
             "ist_date": call["ist_date"],
             "duration_seconds": max(0, int(duration_seconds)),
-            "language": language,
+            "language": final_lang,
             "outcome": outcome,
             "failure_reason": failure_reason,
             "extracted_data": merged_ext,
@@ -628,7 +629,7 @@ class CallOrchestrator:
             call_id=call_id,
             status=status,
             duration_seconds=duration_seconds,
-            language=language,
+            language=final_lang,
             outcome=outcome,
             failure_reason=failure_reason,
             extracted_data=extracted_data,

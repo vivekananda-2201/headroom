@@ -280,3 +280,79 @@ async def test_wait_and_close_session_waits_for_playout_and_sip_drain() -> None:
 
     await wait_and_close_session(sess, sip_drain_seconds=1.8, initial_grace_seconds=0.6, sleep=_fake_sleep)
     assert events == ["sleep:0.6", "wait_playout", "sleep:0.15", "sleep:1.8", "aclose"]
+
+
+@pytest.mark.asyncio
+async def test_wait_for_sip_participant_and_outbound_missing_sip_abort(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.worker import session as worker_session
+    from headroom.worker.session import handle_job, is_sip_participant, wait_for_sip_participant
+
+    assert is_sip_participant(SimpleNamespace(identity="sip-hrc_1", attributes={}, kind=0)) is True
+    assert is_sip_participant(SimpleNamespace(identity="sip_+918000000001", attributes={}, kind=0)) is True
+    assert is_sip_participant(SimpleNamespace(identity="anon", attributes={"sip.trunkPhoneNumber": "770001"}, kind=0)) is True
+    assert is_sip_participant(SimpleNamespace(identity="anon", attributes={}, kind=3)) is True
+    assert is_sip_participant(SimpleNamespace(identity="observer", attributes={}, kind=0)) is False
+
+    # Appears on second poll.
+    room_delayed = SimpleNamespace(remote_participants={})
+    polls = {"n": 0}
+
+    async def _poll_sleep(_sec: float) -> None:
+        polls["n"] += 1
+        room_delayed.remote_participants["sip-hrc_2"] = SimpleNamespace(identity="sip-hrc_2", attributes={}, kind=3)
+
+    found = await wait_for_sip_participant(room_delayed, timeout_seconds=1.0, poll_interval=0.2, sleep=_poll_sleep)
+    assert found is not None and found.identity == "sip-hrc_2"
+    assert polls["n"] == 1
+
+    # Missing SIP participant must abort outbound handle_job with 0s, zero mark_answered, zero TTS.
+    class _BoomSession:
+        def __init__(self, **_kw):
+            raise AssertionError("AgentSession must not start when no SIP participant joined")
+
+    fake_agents = SimpleNamespace(Agent=object, AgentSession=_BoomSession)
+    fake_voice = SimpleNamespace(room_io=SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "livekit", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "livekit.agents", fake_agents)
+    monkeypatch.setitem(sys.modules, "livekit.agents.voice", fake_voice)
+
+    fake_control = AsyncMock()
+    fake_control.claim_call = AsyncMock(
+        return_value={
+            "call_id": "hrc_nosip",
+            "direction": "outbound",
+            "blueprint": {"voice_and_model": {"default_language": "Telugu"}},
+            "variables": {},
+            "caller_history": "",
+        }
+    )
+    fake_control.mark_answered = AsyncMock()
+    fake_control.complete_call = AsyncMock()
+    fake_control.close = AsyncMock()
+    monkeypatch.setattr(worker_session.WorkerControlClient, "from_env", classmethod(lambda cls: fake_control))
+
+    async def _fast_missing(_room, **_kw):
+        return None
+
+    monkeypatch.setattr(worker_session, "wait_for_sip_participant", _fast_missing)
+
+    ctx = SimpleNamespace(
+        connect=AsyncMock(),
+        delete_room=AsyncMock(),
+        job=SimpleNamespace(metadata='{"call_id":"hrc_nosip","direction":"outbound"}'),
+        room=SimpleNamespace(name="hrc-out-hrc_nosip", remote_participants={}),
+    )
+    await handle_job(ctx)
+
+    fake_control.mark_answered.assert_not_called()
+    fake_control.complete_call.assert_awaited_once()
+    call_id_arg, payload_arg = fake_control.complete_call.call_args.args
+    assert call_id_arg == "hrc_nosip"
+    assert payload_arg["status"] == "failed"
+    assert payload_arg["outcome"] == "FAILED"
+    assert payload_arg["failure_reason"] == "no_sip_participant_joined"
+    assert payload_arg["duration_seconds"] == 0
+    assert payload_arg["turns"] == []
+    assert payload_arg["usage"] == {}
+    fake_control.close.assert_awaited_once()
+    ctx.delete_room.assert_awaited_once()
