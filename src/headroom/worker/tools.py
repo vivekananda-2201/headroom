@@ -24,6 +24,8 @@ class CallRuntimeState:
     language_name: str
     supported_languages: list[str] = field(default_factory=list)
     allow_language_switch: bool = True
+    auto_detect_language_switch: bool = False
+    entity_words: set[str] = field(default_factory=set)
     anti_premature_hangup: bool = True
     min_pitch_turns: int = 1
     verification_enabled: bool = False
@@ -42,6 +44,53 @@ class CallRuntimeState:
     agent_turns: list[str] = field(default_factory=list)
     interrupted_turns: int = 0
     false_interrupts: int = 0
+    last_turn_spoke: bool = False
+
+
+_STATE_ONLY_TOOLS = frozenset({"verify_caller", "capture_field", "switch_language", "end_call", "finish_call"})
+
+
+def _parse_tool_output(fnc_out: Any) -> dict[str, Any]:
+    raw = getattr(fnc_out, "output", None)
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def should_cancel_tool_reply(
+    function_calls: Any,
+    function_call_outputs: Any,
+    *,
+    spoke_text: bool,
+    single_turn_enabled: bool = True,
+) -> bool:
+    """Suppress redundant Round-2 LLM call ONLY when Round 1 already emitted spoken text.
+
+    Never cancels Round 2 when `switch_language` succeeded or when a non-state webhook tool ran.
+    """
+    calls = list(function_calls or ())
+    if not calls or not spoke_text:
+        return False
+    if not single_turn_enabled:
+        return any(str(getattr(fc, "name", "") or "") in ("end_call", "finish_call") for fc in calls)
+    outputs = list(function_call_outputs or ())
+    for idx, fc in enumerate(calls):
+        name = str(getattr(fc, "name", "") or "")
+        if name not in _STATE_ONLY_TOOLS:
+            return False
+        parsed = _parse_tool_output(outputs[idx]) if idx < len(outputs) else {}
+        if name == "switch_language" and (parsed.get("ok") is True or parsed.get("switched") is True):
+            return False
+        if name == "verify_caller" and parsed.get("verified") is False:
+            if not any(str(getattr(other, "name", "") or "") in ("end_call", "finish_call") for other in calls):
+                return False
+    return True
 
 
 def evaluate_end_call_guard(
@@ -109,21 +158,29 @@ def build_call_tools(
                 supported_languages=state.supported_languages,
                 allow_switch=state.allow_language_switch,
                 turn_index=len(state.caller_turns),
+                auto_detect=state.auto_detect_language_switch,
+                entity_words=state.entity_words,
+                recent_caller_turns=state.caller_turns,
             ):
-                return json.dumps({"ok": False, "reason": "language_switch_not_permitted", "active_language": state.language_name})
+                return json.dumps({"ok": False, "switched": False, "reason": "language_switch_not_permitted", "active_language": state.language_name})
             tgt_name = code_to_lang(tgt_code)
             state.language_code = tgt_code
             state.language_name = tgt_name
             state.succeeded_tools.add("switch_language")
             await on_switch_language(tgt_code, tgt_name)
-            return json.dumps({"ok": True, "active_language": tgt_name, "language_code": tgt_code})
+            return json.dumps({"ok": True, "switched": True, "active_language": tgt_name, "language_code": tgt_code})
 
+        switch_desc = (
+            "Switch call language smoothly to match the caller's spoken language (no need to ask first)."
+            if state.auto_detect_language_switch
+            else "Switch call language when explicitly requested by the caller."
+        )
         built.append(
             llm.function_tool(
                 _switch_language,
                 raw_schema={
                     "name": "switch_language",
-                    "description": "Switch call language when explicitly requested by the caller.",
+                    "description": switch_desc,
                     "parameters": {
                         "type": "object",
                         "properties": {

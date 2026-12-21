@@ -1,20 +1,49 @@
-"""Tenant-scoped STT language hints, keyword lists, and guarded mid-call switching."""
+"""Tenant-scoped STT language hints, keyword lists, Unicode-safe request detection, and auto-switching."""
 
 from __future__ import annotations
 
 import re
+from typing import Sequence
 
 from headroom.blueprint import CODE_TO_LANG_NAME, lang_to_code
 
-_NEGATION_RE = re.compile(r"\b(?:don't|do not|not in|no|stop)\b|వద్దు|కాదు|नहीं|मत", re.IGNORECASE)
-_SWITCH_PATTERNS: dict[str, re.Pattern[str]] = {
-    "te": re.compile(r"\b(?:telugu|తెలుగు)\b", re.IGNORECASE),
-    "en": re.compile(r"\b(?:english|ఇంగ్లీష్|అంగ్లం|अंग्रेज़ी|इंग्लिश)\b", re.IGNORECASE),
-    "hi": re.compile(r"\b(?:hindi|హిందీ|हिन्दी|हिंदी)\b", re.IGNORECASE),
-    "kn": re.compile(r"\b(?:kannada|కన్నడ|ಕನ್ನಡ)\b", re.IGNORECASE),
-    "ta": re.compile(r"\b(?:tamil|తమిళ్|தமிழ்)\b", re.IGNORECASE),
-    "ml": re.compile(r"\b(?:malayalam|మలయాళం|മലയാളം)\b", re.IGNORECASE),
+_NEGATION_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])(?:don't|do not|not in|not|no|stop)(?![A-Za-z0-9])|వద్దు|కాదు|नहीं|मत|ಬೇಡ|வேண்டாம்|വേണ്ട)",
+    re.IGNORECASE,
+)
+
+# Python `\b` treats Indic combining vowel signs (e.g. `ు`, `ీ`, `्`, `്`, `்`) as non-word characters,
+# so standalone `"తెలుగు."` or `"हिंदी."` fail `\b...\b`. Match ASCII and Indic forms with explicit boundaries.
+_INDIC_LEFT = r"(?<![\u0900-\u0DFF])"
+_INDIC_RIGHT = r"(?:$|[\s.,!?।;:()\"'\-]|లో|లోనే|కి|భాష|में|मे|की|का|ಲ್ಲಿ|ಗೆ|இல்|ൽ)"
+_SWITCH_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
+    "te": (
+        re.compile(r"\btelugu\b", re.IGNORECASE),
+        re.compile(rf"{_INDIC_LEFT}(?:తెలుగు|तेलुगु|तेलुगू|தெலுங்கு|ತೆಲುಗು|തെലുങ്ക്){_INDIC_RIGHT}"),
+    ),
+    "en": (
+        re.compile(r"\benglish\b", re.IGNORECASE),
+        re.compile(rf"{_INDIC_LEFT}(?:ఇంగ్లీష్|ఇంగ్లీషు|అంగ్లం|अंग्रेज़ी|अंग्रेजी|इंग्लिश|ஆங்கிலம்|ಇಂಗ್ಲಿಷ್|ഇംഗ്ലീഷ്){_INDIC_RIGHT}"),
+    ),
+    "hi": (
+        re.compile(r"\bhindi\b", re.IGNORECASE),
+        re.compile(rf"{_INDIC_LEFT}(?:హిందీ|हिन्दी|हिंदी|இந்தி|ಹಿಂದಿ|ഹിന്ദി){_INDIC_RIGHT}"),
+    ),
+    "kn": (
+        re.compile(r"\bkannada\b", re.IGNORECASE),
+        re.compile(rf"{_INDIC_LEFT}(?:కన్నడ|కన్నడం|कन्नड़|கன்னடம்|ಕನ್ನಡ|കന്നഡ){_INDIC_RIGHT}"),
+    ),
+    "ta": (
+        re.compile(r"\btamil\b", re.IGNORECASE),
+        re.compile(rf"{_INDIC_LEFT}(?:తమిళ్|తమిళం|तमिल|தமிழ்|ತಮಿಳು|തമിഴ്){_INDIC_RIGHT}"),
+    ),
+    "ml": (
+        re.compile(r"\bmalayalam\b", re.IGNORECASE),
+        re.compile(rf"{_INDIC_LEFT}(?:మలయాళం|मलयालम|மலையாளம்|ಮಲಯಾಳಂ|മലയാളം){_INDIC_RIGHT}"),
+    ),
 }
+
+_INDIC_ANY_RE = re.compile(r"[\u0900-\u0DFF]")
 _SCRIPT_PATTERNS: dict[str, re.Pattern[str]] = {
     "te": re.compile(r"[\u0C00-\u0C7F]"),
     "hi": re.compile(r"[\u0900-\u097F]"),
@@ -22,15 +51,52 @@ _SCRIPT_PATTERNS: dict[str, re.Pattern[str]] = {
     "ta": re.compile(r"[\u0B80-\u0BFF]"),
     "ml": re.compile(r"[\u0D00-\u0D7F]"),
 }
+_HOLD_PROMPT_RE = re.compile(r"(?:stay|hold)\s+on\s+the\s+line|please\s+hold", re.I)
+
+_EN_LOANWORDS: frozenset[str] = frozenset(
+    {
+        "hello", "helo", "hi", "hey", "ok", "okay", "yes", "yeah", "yep", "no", "not", "good",
+        "fine", "thanks", "thank", "you", "please", "sir", "madam", "mam", "bro", "brother",
+        "software", "renewal", "renew", "plan", "package", "license", "expiry", "expire",
+        "appointment", "slot", "booking", "confirm", "schedule", "order", "orders", "ticket", "status",
+        "payment", "pay", "paid", "bill", "bills", "invoice", "amount", "fee", "fees",
+        "balance", "due", "date", "today", "tomorrow", "week", "weeks", "days", "day", "month",
+        "upi", "phonepe", "gpay", "google", "paytm", "account", "accounts", "team", "number", "phone",
+        "call", "back", "callback", "wait", "minute", "minutes", "sorry", "check", "update",
+        "record", "already", "half", "percent", "message", "one", "two", "three", "four", "five",
+        "stay", "line", "hold", "on", "the", "whatsapp", "email", "sms", "gst", "cash", "credit",
+        "enquiry", "inquiry", "price", "rate", "rates", "stock", "quantity", "qty", "delivery",
+        "dispatch", "discount", "offer", "offers", "brand", "brands", "parts", "part", "spare",
+        "spares", "automobile", "automobiles", "automotive", "oem", "aftermarket", "genuine",
+        "product", "products", "item", "items", "shop", "dealer", "retailer", "wholesaler",
+        "mechanic", "garage", "office", "school", "hospital", "furniture", "lighting", "export",
+        "catalog", "catalogue", "details", "brochure", "sample", "moq", "margin", "warranty",
+        "complaint", "issue", "done", "bye", "adios",
+    }
+)
+
+
+def tokenize_entity_words(entity_words: set[str] | frozenset[str] | Sequence[str]) -> set[str]:
+    """Flatten multi-word phrases (company, agent, catalog keywords) into lowercase alpha tokens."""
+    tokens: set[str] = set()
+    for item in entity_words:
+        for w in re.findall(r"[a-z]{2,}", str(item or "").lower()):
+            tokens.add(w)
+    return tokens
+
+
+def _substantive_english_words(text: str, entity_tokens: set[str]) -> list[str]:
+    words = re.findall(r"[a-z]{2,}", (text or "").lower())
+    return [w for w in words if w not in _EN_LOANWORDS and w not in entity_tokens]
 
 
 def requested_language(text: str) -> str | None:
-    """Detect explicit caller request to switch language, ignoring negated mentions."""
+    """Detect explicit caller request to switch language across ASCII & Indic scripts, ignoring negations."""
     raw = str(text or "").strip()
     if not raw or _NEGATION_RE.search(raw):
         return None
-    for code, pat in _SWITCH_PATTERNS.items():
-        if pat.search(raw):
+    for code, patterns in _SWITCH_PATTERNS.items():
+        if any(pat.search(raw) for pat in patterns):
             return code
     return None
 
@@ -68,6 +134,74 @@ def build_stt_keywords(
     return out
 
 
+def detect_spoken_language(
+    caller_text: str,
+    *,
+    current_code: str,
+    supported_languages: list[str] | None = None,
+    entity_words: set[str] | frozenset[str] = frozenset(),
+    recent_caller_turns: Sequence[str] = (),
+    allow_auto: bool = False,
+) -> str | None:
+    """Return a new ISO language code if caller explicitly requested or clearly spoke it.
+
+    - Explicit mentions (`"Telugu"`, `"తెలుగు."`, `"हिंदी."`, etc.) always win.
+    - When `allow_auto=True`:
+      - Any single turn with >= 4 chars of a supported Indic script switches immediately
+        (without requiring `turn_index <= 1` or asking permission).
+      - Switching regional -> English requires >= 4 substantive non-loanword English words
+        in the turn OR 2 consecutive pure-English turns with >= 2 substantive words each.
+    """
+    raw = str(caller_text or "").strip()
+    if not raw:
+        return None
+    cur = lang_to_code(current_code, default="en")
+    allowed_codes = {
+        lang_to_code(x, default="")
+        for x in (supported_languages or list(CODE_TO_LANG_NAME))
+        if lang_to_code(x, default="") in CODE_TO_LANG_NAME
+    }
+
+    explicit = requested_language(raw)
+    if explicit and explicit != cur and (not allowed_codes or explicit in allowed_codes):
+        return explicit
+
+    if not allow_auto:
+        return None
+
+    # Regional script detection: pick dominant supported Indic script with >= 4 characters.
+    cur_count = len(_SCRIPT_PATTERNS[cur].findall(raw)) if cur in _SCRIPT_PATTERNS else 0
+    best_code: str | None = None
+    best_count = 0
+    for code, pat in _SCRIPT_PATTERNS.items():
+        if code == cur or (allowed_codes and code not in allowed_codes):
+            continue
+        cnt = len(pat.findall(raw))
+        if cnt >= 4 and (cur_count == 0 or cnt >= cur_count * 2) and cnt > best_count:
+            best_code = code
+            best_count = cnt
+    if best_code:
+        return best_code
+
+    # Sustained English detection (never flip regional -> English on loanwords or mixed Indic turns).
+    if cur != "en" and (not allowed_codes or "en" in allowed_codes):
+        if _INDIC_ANY_RE.search(raw) or _HOLD_PROMPT_RE.search(raw):
+            return None
+        ent_tokens = tokenize_entity_words(entity_words)
+        if len(_substantive_english_words(raw, ent_tokens)) >= 4:
+            return "en"
+        tail = [str(t or "").strip() for t in (recent_caller_turns or [raw])[-2:] if str(t or "").strip()]
+        if len(tail) == 2 and all(
+            not _INDIC_ANY_RE.search(t)
+            and not _HOLD_PROMPT_RE.search(t)
+            and len(_substantive_english_words(t, ent_tokens)) >= 2
+            for t in tail
+        ):
+            return "en"
+
+    return None
+
+
 def can_switch_language(
     *,
     current_code: str,
@@ -76,8 +210,11 @@ def can_switch_language(
     supported_languages: list[str] | None = None,
     allow_switch: bool = True,
     turn_index: int = 1,
+    auto_detect: bool = False,
+    entity_words: set[str] | frozenset[str] = frozenset(),
+    recent_caller_turns: Sequence[str] = (),
 ) -> bool:
-    """Block accidental loanword flips to English; allow explicit requests and Turn-1 regional script."""
+    """Allow explicit requests globally, Turn-1 regional script, and smooth detection when `auto_detect=True`."""
     if not allow_switch:
         return False
     cur = lang_to_code(current_code, default="en")
@@ -92,10 +229,20 @@ def can_switch_language(
     explicit = requested_language(caller_text)
     if explicit == tgt:
         return True
-    # Permit Turn-1 upgrade from English to regional language if caller speaks regional script.
+    if auto_detect:
+        detected = detect_spoken_language(
+            caller_text,
+            current_code=cur,
+            supported_languages=supported_languages,
+            entity_words=entity_words,
+            recent_caller_turns=recent_caller_turns,
+            allow_auto=True,
+        )
+        return detected == tgt
+    # Strict mode (Collection default): permit Turn-1 upgrade from English to regional script.
     if turn_index <= 1 and cur == "en" and tgt in _SCRIPT_PATTERNS:
         return bool(_SCRIPT_PATTERNS[tgt].search(caller_text))
-    # Never flip from regional -> English without an explicit request.
+    # Never flip from regional -> English without an explicit request in strict mode.
     if cur != "en" and tgt == "en":
         return False
     return False

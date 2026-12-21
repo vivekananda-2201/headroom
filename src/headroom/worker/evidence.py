@@ -1,12 +1,18 @@
-"""Speech hygiene, off-language guard, question detection, and claim-guard helpers."""
+"""Speech hygiene, Telinglish-safe off-language guard, clause chunker, and claim-guard helpers."""
 
 from __future__ import annotations
 
 import re
+from typing import Any, AsyncIterable
+
+from headroom.worker.language import tokenize_entity_words
 
 FINAL_GOODBYE_DIRECTIVE = (
     "Deliver one short, warm goodbye sentence in the active language without asking any new question."
 )
+
+LEAKED_CODE_RE = re.compile(r"functions?\.|end_call|finish_call|switch_language|```|\{\s*\"", re.I)
+OPEN_BRACKET_RE = re.compile(r"^\s*[\[{]")
 
 _QUESTION_RE = re.compile(
     r"(\?|\b(?:when|what|which|where|who|how|can you|could you|would you|will you|is this|are you|do you|shall i)\b|"
@@ -30,21 +36,24 @@ _SCRIPT_RANGES = {
 
 DEFAULT_LOANWORDS: frozenset[str] = frozenset(
     {
-        "ok", "okay", "yes", "no", "hello", "hi", "bye", "thanks", "thank", "please", "sorry",
-        "order", "enquiry", "inquiry", "invoice", "bill", "amount", "payment", "pay", "paid",
-        "price", "rate", "stock", "quantity", "delivery", "dispatch", "whatsapp", "email", "sms",
-        "upi", "phonepe", "gpay", "paytm", "cash", "credit", "gst", "discount", "offer", "brand",
-        "parts", "product", "item", "batch", "date", "time", "tomorrow", "today", "callback",
-        "number", "phone", "address", "shop", "dealer", "retailer", "wholesaler", "mechanic",
+        "ok", "okay", "yes", "yeah", "no", "hello", "hi", "bye", "thanks", "thank", "please", "sorry",
+        "order", "orders", "enquiry", "inquiry", "invoice", "bill", "amount", "payment", "pay", "paid",
+        "price", "rate", "rates", "stock", "quantity", "qty", "delivery", "dispatch", "whatsapp", "email", "sms",
+        "upi", "phonepe", "gpay", "paytm", "cash", "credit", "gst", "discount", "offer", "offers", "brand", "brands",
+        "parts", "part", "spare", "spares", "oem", "aftermarket", "genuine", "automobile", "automotive",
+        "product", "products", "item", "items", "batch", "date", "time", "tomorrow", "today", "callback",
+        "number", "phone", "address", "shop", "dealer", "retailer", "wholesaler", "mechanic", "garage",
         "account", "balance", "promise", "dispute", "complaint", "ticket", "reference", "sir", "madam",
-        "rupees", "rs", "lakh", "crore", "percent", "minimum", "maximum", "sample", "catalogue", "catalog",
+        "rupees", "rs", "lakh", "crore", "percent", "minimum", "maximum", "moq", "margin", "warranty",
+        "sample", "catalogue", "catalog", "details", "brochure", "supplier", "vendor", "institutional",
+        "furniture", "lighting", "school", "schools", "hospital", "hospitals", "office", "offices", "export",
+        "brake", "pad", "pads", "clutch", "filter", "oil", "battery", "tyre", "tyres", "chain", "kit",
     }
 )
 
 
 def clean_stt_text(text: str) -> str:
-    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
-    return cleaned
+    return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
 def looks_like_question(text: str) -> bool:
@@ -74,22 +83,111 @@ def is_off_language_english(
     """Detect accidental full-English assistant drift during a non-English call.
 
     Always returns False once `finished=True` so closing goodbyes are never silenced.
-    Allows loanwords, brand/catalog tokens, and short mixed Telinglish phrases.
+    Safe for opening 28-char clauses and Telinglish phrases starting with brand/product loanwords.
     """
     if finished or active_lang_code == "en":
         return False
     text = str(chunk or "").strip()
-    if len(text) < 28:
+    if len(text) < 36:
         return False
     script_re = _SCRIPT_RANGES.get(active_lang_code)
     if script_re and script_re.search(text):
         return False
     words = [w.lower() for w in _LATIN_WORD_RE.findall(text)]
-    if len(words) < 6:
+    if len(words) < 7:
         return False
-    whitelist = DEFAULT_LOANWORDS | {w.lower() for w in entity_words if w}
+    whitelist = DEFAULT_LOANWORDS | tokenize_entity_words(entity_words)
     non_whitelisted = [w for w in words if w not in whitelist]
-    return len(non_whitelisted) >= 5 and (len(non_whitelisted) / len(words)) >= 0.65
+    return len(non_whitelisted) >= 6 and (len(non_whitelisted) / len(words)) >= 0.70
+
+
+def fallback_prompt_for_language(lang_code: str) -> str:
+    return {
+        "te": "చెప్పండి అండీ?",
+        "hi": "बताइए जी?",
+        "kn": "ಹೇಳಿ?",
+        "ta": "சொல்லுங்க?",
+        "ml": "പറയൂ?",
+        "en": "Could you share a bit more?",
+    }.get(lang_code, "Could you share a bit more?")
+
+
+async def iter_tts_clauses(
+    chunks: AsyncIterable[str],
+    *,
+    active_lang_code_fn: Any,
+    entity_words: set[str] | frozenset[str] = frozenset(),
+    finished_fn: Any = lambda: False,
+    first_clause_chars: int = 28,
+    subsequent_clause_chars: int = 75,
+) -> AsyncIterable[str]:
+    """Buffer streaming LLM tokens into natural clause chunks before TTS & off-language filtering."""
+    first_limit = max(15, min(int(first_clause_chars or 28), 100))
+    pending = ""
+    emitted = False
+    saw_stripped = False
+    need_space = False
+
+    def _emit(val: str) -> str:
+        nonlocal emitted, need_space
+        out_str = (" " if need_space and not val.startswith(" ") else "") + val
+        emitted = True
+        need_space = True
+        return out_str
+
+    def _filter(piece: str) -> str:
+        cleaned = speakable(piece)
+        if not cleaned:
+            return ""
+        if is_off_language_english(
+            cleaned,
+            active_lang_code=str(active_lang_code_fn()),
+            entity_words=entity_words,
+            finished=bool(finished_fn()),
+        ):
+            return ""
+        return cleaned
+
+    async for chunk in chunks:
+        pending += str(chunk or "")
+        if code := LEAKED_CODE_RE.search(pending):
+            before = pending[: code.start()].strip()
+            if before:
+                out = _filter(before)
+                if out:
+                    yield _emit(out)
+            async for _ in chunks:
+                pass
+            return
+        if OPEN_BRACKET_RE.search(pending):
+            continue
+        if m := re.search(r"[,.;?!—\n](?=\s|$)", pending):
+            cut = m.end()
+        else:
+            clause_limit = subsequent_clause_chars if emitted else first_limit
+            if len(pending) >= clause_limit:
+                cand = max(pending.rfind(" "), pending.rfind("\n"))
+                cut = cand if (emitted or cand >= 12) else -1
+            else:
+                cut = -1
+        if cut > 0:
+            piece = pending[: cut + 1] if cut < len(pending) and pending[cut] in " \n" else pending[:cut]
+            out = _filter(piece)
+            if out:
+                yield _emit(out)
+            elif piece.strip():
+                saw_stripped = True
+            pending = pending[cut:].lstrip(" ")
+
+    if pending.strip():
+        out = _filter(pending)
+        if out:
+            yield _emit(out)
+        else:
+            saw_stripped = True
+
+    if not emitted and saw_stripped and not bool(finished_fn()):
+        yield fallback_prompt_for_language(str(active_lang_code_fn()))
 
 
 def missing_claimed_tool(

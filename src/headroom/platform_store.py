@@ -1017,6 +1017,15 @@ class PlatformStore:
                         llm_input_tokens, llm_cached_tokens, llm_output_tokens,
                         llm_reasoning_tokens, estimated_cost_inr, metrics_json, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (call_id, kind) WHERE call_id IS NOT NULL DO UPDATE SET
+                        model = excluded.model,
+                        llm_input_tokens = headroom_usage_ledger.llm_input_tokens + excluded.llm_input_tokens,
+                        llm_cached_tokens = headroom_usage_ledger.llm_cached_tokens + excluded.llm_cached_tokens,
+                        llm_output_tokens = headroom_usage_ledger.llm_output_tokens + excluded.llm_output_tokens,
+                        llm_reasoning_tokens = headroom_usage_ledger.llm_reasoning_tokens + excluded.llm_reasoning_tokens,
+                        estimated_cost_inr = headroom_usage_ledger.estimated_cost_inr + excluded.estimated_cost_inr,
+                        metrics_json = excluded.metrics_json,
+                        created_at = excluded.created_at
                     """
                 ),
                 (

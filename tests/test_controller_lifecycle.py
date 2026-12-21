@@ -524,3 +524,40 @@ class ControllerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     store.close()
             finally:
                 await node1.close()
+
+    async def test_cordoned_unverified_overflow_node_does_not_auto_boot(self) -> None:
+        with TemporaryDirectory() as tmp:
+            node1 = MockVoiceNodeServer("v1")
+            p1 = await node1.start()
+            try:
+                cfg_path = write_test_config(
+                    Path(tmp) / "config.yaml",
+                    {
+                        "server": {"manage_power": True},
+                        "store": {"backend": "sqlite", "sqlite_path": "cordon.db"},
+                        "schedule": {"open_at": "08:00", "warm_at": "07:50", "close_at": "19:00", "timezone": "Asia/Kolkata"},
+                        "scaling": {"min_warm_nodes": 1, "off_hours_min_warm_nodes": 1, "reserved_inbound_slots": 0},
+                        "qualification": {"auto_qualify": False, "runner": ["echo"]},
+                        "nodes": [
+                            {"id": "v1", "host": "127.0.0.1", "port": p1, "scheme": "http", "max_concurrent_calls": 10, "provider": {"type": "static"}},
+                            {"id": "v2", "host": "127.0.0.1", "port": 59999, "scheme": "http", "max_concurrent_calls": 6, "provider": {"type": "static"}},
+                        ],
+                    },
+                )
+                cfg = Config.read(cfg_path)
+                store = create_store(cfg)
+                power = MockPowerProvider({"v1": MockVmRecord("RUNNING"), "v2": MockVmRecord("TERMINATED")})
+                ctrl = FleetController(cfg, store, power=power, node_client=NodeClient())
+                try:
+                    t_day = at(10, 0)
+                    await ctrl.restore(t_day)
+                    await ctrl.set_admin_drain("v2", True, t_day)
+                    await ctrl.tick(t_day)
+                    self.assertEqual(power.vms["v2"].state, "TERMINATED")
+                    self.assertEqual(power.vms["v2"].starts, 0)
+                finally:
+                    await ctrl.shutdown()
+                    await ctrl.nodes.close()
+                    store.close()
+            finally:
+                await node1.close()

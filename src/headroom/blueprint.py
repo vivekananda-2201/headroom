@@ -20,6 +20,9 @@ DEFAULT_VOICE_AND_MODEL: dict[str, Any] = {
     "default_language": "Telugu",
     "supported_languages": ["Telugu", "English", "Hindi"],
     "allow_language_switch": True,
+    "auto_detect_language_switch": False,
+    "allow_interrupt_opening": False,
+    "noise_cancellation": "webrtc",
     "llm_model": "gpt-6-luna",
     "service_tier": "priority",
     "temperature": 0.3,
@@ -27,6 +30,7 @@ DEFAULT_VOICE_AND_MODEL: dict[str, Any] = {
     "tts_provider": "smallest",
     "tts_voice": "",
     "tts_model": "lightning_v3.1_pro",
+    "tts_sample_rate": 16000,
     "tts_speed": 1.0,
     "tts_max_buffer_ms": 100,
     "tts_first_clause_chars": 28,
@@ -41,7 +45,7 @@ DEFAULT_VOICE_AND_MODEL: dict[str, Any] = {
     "vad_min_silence": 0.30,
     "vad_min_speech": 0.25,
     "vad_threshold": 0.80,
-    "endpointing_min_delay": 0.05,
+    "endpointing_min_delay": 0.15,
     "endpointing_max_delay": 0.90,
     "interrupt_min_seconds": 0.70,
     "interrupt_min_words": 2,
@@ -117,14 +121,24 @@ _BLUEPRINT_SCHEMA: dict[str, Any] = {
                 "default_language": {"type": "string"},
                 "supported_languages": {"type": "array", "items": {"type": "string"}},
                 "allow_language_switch": {"type": "boolean"},
+                "auto_detect_language_switch": {"type": "boolean"},
+                "allow_interrupt_opening": {"type": "boolean"},
+                "noise_cancellation": {"type": "string", "enum": ["off", "webrtc"]},
                 "llm_model": {"type": "string", "minLength": 1},
                 "service_tier": {"type": "string"},
                 "temperature": {"type": "number", "minimum": 0.0, "maximum": 2.0},
                 "max_completion_tokens": {"type": "integer", "minimum": 16, "maximum": 4096},
                 "tts_voice": {"type": "string"},
+                "tts_sample_rate": {"type": "integer", "enum": [8000, 16000, 24000]},
                 "tts_speed": {"type": "number", "minimum": 0.5, "maximum": 2.0},
+                "tts_max_buffer_ms": {"type": "integer", "minimum": 0, "maximum": 3000},
+                "tts_first_clause_chars": {"type": "integer", "minimum": 15, "maximum": 100},
                 "stt_model": {"type": "string"},
+                "openai_stt_prefix_ms": {"type": "integer", "minimum": 100, "maximum": 800},
+                "openai_stt_silence_ms": {"type": "integer", "minimum": 40, "maximum": 600},
                 "auto_gain_control": {"type": "boolean"},
+                "endpointing_min_delay": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "endpointing_max_delay": {"type": "number", "minimum": 0.3, "maximum": 3.5},
                 "user_away_timeout": {"type": "number", "minimum": 3.0, "maximum": 60.0},
                 "interrupt_min_words": {"type": "integer", "minimum": 0, "maximum": 10},
             },
@@ -467,8 +481,14 @@ def compile_system_prompt(
     if global_prompt:
         parts.append(f"Core Instructions:\n{global_prompt}")
 
-    # Language lock rules.
-    if vm.get("allow_language_switch", True):
+    # Language lock / smooth auto-switch rules.
+    if vm.get("allow_language_switch", True) and vm.get("auto_detect_language_switch", False):
+        parts.append(
+            f"Language Rules: Respond in {lang_name} for this turn. Smoothly match whichever supported language "
+            f"({supported}) the caller speaks right away — do NOT ask permission to switch languages. "
+            "Never switch back to English because of isolated loanwords, brand names, numbers, or short words like OK/Yes/order."
+        )
+    elif vm.get("allow_language_switch", True):
         parts.append(
             f"Language Rules: Respond ONLY in {lang_name} unless the caller explicitly requests another supported "
             f"language ({supported}) and you invoke `switch_language`. Never switch languages because of isolated "

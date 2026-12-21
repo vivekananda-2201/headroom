@@ -337,9 +337,13 @@ class AiService:
         )
         raw_content = str(assistant_msg.get("content") or "{}")
         try:
-            parsed = json.loads(raw_content)
+            loaded = json.loads(raw_content)
+            parsed = loaded if isinstance(loaded, dict) else {"outcome": "", "intent": "", "summary": raw_content[:500], "extracted_data": {}}
         except json.JSONDecodeError:
             parsed = {"outcome": "", "intent": "", "summary": raw_content[:500], "extracted_data": {}}
+
+        raw_extra = parsed.get("extracted_data")
+        extracted_data = dict(raw_extra) if isinstance(raw_extra, dict) else {}
 
         cost_inr = estimate_ai_cost_inr(
             self.pricing,
@@ -364,6 +368,6 @@ class AiService:
             "outcome": str(parsed.get("outcome") or ""),
             "intent": str(parsed.get("intent") or ""),
             "summary": str(parsed.get("summary") or ""),
-            "extracted_data": dict(parsed.get("extracted_data") or {}),
+            "extracted_data": extracted_data,
             "usage": {**usage, "model": model, "estimated_cost_inr": cost_inr},
         }

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from typing import Any, AsyncIterable
 
 from headroom.blueprint import (
@@ -21,14 +22,13 @@ from headroom.worker.control_client import WorkerControlClient
 from headroom.worker.evidence import (
     FINAL_GOODBYE_DIRECTIVE,
     clean_stt_text,
-    is_off_language_english,
     is_passive_invitation,
-    speakable,
+    iter_tts_clauses,
 )
-from headroom.worker.language import build_stt_keywords, build_stt_languages
+from headroom.worker.language import build_stt_keywords, build_stt_languages, detect_spoken_language
 from headroom.worker.metrics import UsageCollector
 from headroom.worker.recording import read_recording_bytes, timed, transcribe_backup_wav, wav_bytes
-from headroom.worker.tools import CallRuntimeState, build_call_tools
+from headroom.worker.tools import CallRuntimeState, build_call_tools, should_cancel_tool_reply
 
 log = logging.getLogger("headroom.worker.session")
 
@@ -202,11 +202,22 @@ def _build_stt(vm: dict[str, Any], *, company_name: str, agent_name: str) -> Any
         configured_keywords=list(vm.get("stt_keywords") or []),
     )
     stt_model = str(vm.get("stt_model") or "gpt-transcribe").strip()
+    options: dict[str, Any] = {}
+    if stt_model.startswith("gpt-transcribe"):
+        prefix_ms = max(100, min(int(vm.get("openai_stt_prefix_ms") or 250), 800))
+        silence_ms = max(40, min(int(vm.get("openai_stt_silence_ms") or 90), 600))
+        options["turn_detection"] = {
+            "type": "server_vad",
+            "threshold": 0.5,
+            "prefix_padding_ms": prefix_ms,
+            "silence_duration_ms": silence_ms,
+        }
     return openai.STT(
         model=stt_model,
         language=stt_langs if len(stt_langs) > 1 else stt_langs[0],
         keywords=keywords or None,
         use_realtime=True,
+        **options,
     )
 
 
@@ -221,14 +232,188 @@ def _build_tts(vm: dict[str, Any]) -> Any:
     if model.startswith("lightning_v3") and voice_id and not voice_id.startswith("voice_") and env_voice:
         log.warning("tts_voice %r is incompatible with %s; falling back to SMALLEST_TTS_VOICE_ID", voice_id, model)
         voice_id = env_voice
+    max_buffer_delay_ms = max(0, min(int(vm.get("tts_max_buffer_ms") or 100), 3000))
+    sample_rate = int(vm.get("tts_sample_rate") or 16000)
     return smallestai.TTS(
         model=model,
         voice_id=voice_id or None,
         speed=float(vm.get("tts_speed") or 1.0),
+        sample_rate=sample_rate,
         language="auto",
         number_pronunciation_language=os.getenv("SMALLEST_NUMBER_LANGUAGE", "en"),
-        max_buffer_flush_ms=int(vm.get("tts_max_buffer_ms") or 100),
+        max_buffer_delay_ms=max_buffer_delay_ms,
     )
+
+
+def build_turn_handling(vm: dict[str, Any]) -> dict[str, Any]:
+    """Build LiveKit Agents v1.9+ turn_handling dict (replacing deprecated flat kwargs)."""
+    preemptive_gen = bool(vm.get("preemptive_generation", True))
+    return {
+        "turn_detection": "vad",
+        "endpointing": {
+            "min_delay": float(vm.get("endpointing_min_delay") if vm.get("endpointing_min_delay") is not None else 0.15),
+            "max_delay": float(vm.get("endpointing_max_delay") or 0.90),
+        },
+        "interruption": {
+            "mode": "vad",
+            "min_duration": float(vm.get("interrupt_min_seconds") or 0.70),
+            "min_words": int(vm.get("interrupt_min_words") if vm.get("interrupt_min_words") is not None else 2),
+            "resume_false_interruption": bool(vm.get("resume_false_interruption", False)),
+            "false_interruption_timeout": float(vm.get("false_interruption_timeout") or 1.50),
+        },
+        "preemptive_generation": {
+            "enabled": preemptive_gen,
+            "preemptive_tts": bool(preemptive_gen and vm.get("preemptive_tts", True)),
+        },
+    }
+
+
+def extract_turn_latency_ms(metrics: Any) -> float | None:
+    """Compute agent turn latency (ms) from ChatMessage.metrics if available."""
+    if not isinstance(metrics, dict):
+        return None
+    e2e = metrics.get("e2e_latency")
+    if isinstance(e2e, (int, float)) and e2e > 0:
+        return round(float(e2e) * 1000.0, 1)
+    llm_ttft = metrics.get("llm_node_ttft")
+    tts_ttfb = metrics.get("tts_node_ttfb")
+    total = 0.0
+    if isinstance(llm_ttft, (int, float)) and llm_ttft > 0:
+        total += float(llm_ttft)
+    if isinstance(tts_ttfb, (int, float)) and tts_ttfb > 0:
+        total += float(tts_ttfb)
+    return round(total * 1000.0, 1) if total > 0 else None
+
+
+def replace_system_prompt(turn_ctx: Any, new_prompt: str) -> bool:
+    """Replace the system prompt inside a LiveKit turn_ctx copy before the current turn hits the LLM."""
+    items = getattr(turn_ctx, "items", None)
+    if not isinstance(items, list):
+        return False
+    for item in items:
+        if str(getattr(item, "role", "") or "") == "system":
+            if hasattr(item, "content"):
+                item.content = [new_prompt] if isinstance(getattr(item, "content"), list) else new_prompt
+                return True
+    return False
+
+
+class PlayedTranscriptMatcher:
+    """Tracks recently played assistant words to drop echoed STT segments."""
+
+    def __init__(self) -> None:
+        self._current = ""
+        self._previous = ""
+        self._last_played = 0.0
+        self._last_segment = 0.0
+
+    def capture(self, text: str) -> None:
+        self._current = (self._current + text)[-1000:]
+        self._last_played = time.monotonic()
+
+    def flush(self) -> None:
+        if self._current:
+            self._previous, self._current = self._current, ""
+            self._last_segment = time.monotonic()
+
+    @staticmethod
+    def _words(text: str) -> list[str]:
+        return "".join(
+            ch if ch.isalnum() or unicodedata.category(ch).startswith("M") else " "
+            for ch in unicodedata.normalize("NFC", str(text or "").casefold())
+        ).split()
+
+    def echoes(self, text: str, *, final: bool) -> bool:
+        now = time.monotonic()
+        if now - self._last_played > 1.5:
+            return False
+        words = self._words(text)
+        # Keep short answers and stop words intact on final transcripts.
+        if not words or (final and (len(words) < 3 or len(set(words)) < 2)):
+            return False
+        reference = self._current
+        if now - self._last_segment <= 1.5:
+            reference = f"{self._previous} {reference}"
+        return f" {' '.join(words)} " in f" {' '.join(self._words(reference))} "
+
+
+def _make_played_output(matcher: PlayedTranscriptMatcher) -> Any | None:
+    try:
+        from livekit.agents.voice.io import TextOutput
+    except Exception:
+        return None
+
+    class _PlayedSink(TextOutput):
+        def __init__(self) -> None:
+            super().__init__(label="played_transcript", next_in_chain=None)
+
+        async def capture_text(self, text: str) -> None:
+            matcher.capture(text)
+
+        def flush(self) -> None:
+            matcher.flush()
+
+    return _PlayedSink()
+
+
+def _make_noise_filter(vm: dict[str, Any]) -> Any | None:
+    mode = str(vm.get("noise_cancellation") if vm.get("noise_cancellation") is not None else "webrtc").strip().lower()
+    if mode in ("", "off", "none", "false", "0"):
+        return None
+    if mode != "webrtc":
+        return None
+    try:
+        from livekit import rtc
+    except Exception:
+        return None
+
+    class _WebRTCNoiseSuppression(rtc.FrameProcessor[rtc.AudioFrame]):
+        def __init__(self) -> None:
+            self._enabled = True
+            self._processor: Any = rtc.AudioProcessingModule(noise_suppression=True, high_pass_filter=True)
+
+        @property
+        def enabled(self) -> bool:
+            return self._enabled
+
+        @enabled.setter
+        def enabled(self, value: bool) -> None:
+            self._enabled = value
+
+        def _process(self, frame: rtc.AudioFrame) -> rtc.AudioFrame:
+            if self._processor is not None and frame.samples_per_channel * 100 == frame.sample_rate:
+                try:
+                    self._processor.process_stream(frame)
+                except RuntimeError:
+                    log.warning("WebRTC noise suppression failed; falling back to unfiltered audio")
+                    self._close()
+            return frame
+
+        def _close(self) -> None:
+            self._enabled = False
+            self._processor = None
+
+    return _WebRTCNoiseSuppression()
+
+
+async def _synthesize_opening(tts_engine: Any, text: str) -> list[Any] | None:
+    """Pre-synthesize opening greeting during call setup so audio starts immediately."""
+    try:
+        frames: list[Any] = []
+        async with tts_engine.synthesize(text) as stream:
+            async for ev in stream:
+                frames.append(ev.frame)
+        return frames or None
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.warning("Opening greeting pre-synthesis failed; falling back to live TTS")
+        return None
+
+
+async def _iter_frames(frames: list[Any]) -> AsyncIterable[Any]:
+    for frame in frames:
+        yield frame
 
 
 async def wait_and_close_session(
@@ -404,6 +589,8 @@ async def handle_job(ctx: Any) -> None:
         language_name=code_to_lang(default_code),
         supported_languages=list(vm.get("supported_languages") or [default_lang]),
         allow_language_switch=bool(vm.get("allow_language_switch", True)),
+        auto_detect_language_switch=bool(vm.get("auto_detect_language_switch", False)),
+        entity_words=entity_words,
         anti_premature_hangup=bool(orch.get("anti_premature_hangup", True)),
         min_pitch_turns=int(orch.get("min_pitch_turns", 1) or 0),
         verification_enabled=bool(ver.get("enabled", False)),
@@ -413,6 +600,10 @@ async def handle_job(ctx: Any) -> None:
     turns_log: list[dict[str, Any]] = []
     recent_audio: deque[bytes] = deque(maxlen=400)  # ~20s PCM buffer at 50ms frames for recover()
     session_ref: dict[str, Any] = {}
+    played_matcher = PlayedTranscriptMatcher()
+    played_output = _make_played_output(played_matcher)
+    audio_filter = _make_noise_filter(vm)
+    first_clause_chars = int(vm.get("tts_first_clause_chars") or 28)
 
     async def _close_after_reply(sip_drain_seconds: float = 1.8) -> None:
         if state.closing:
@@ -424,12 +615,13 @@ async def handle_job(ctx: Any) -> None:
         except Exception:
             log.warning("Error during close_after_reply for %s", call_id)
 
-    async def _on_switch_language(new_code: str, new_name: str) -> None:
+    async def _on_switch_language(new_code: str, new_name: str) -> str:
+        new_prompt = compile_system_prompt(bp, variables, caller_history, active_language=new_name)
         agent_obj = session_ref.get("agent")
         if agent_obj is not None:
-            new_prompt = compile_system_prompt(bp, variables, caller_history, active_language=new_name)
             await agent_obj.update_instructions(new_prompt)
         log.info("Language switched for %s -> %s (%s)", call_id, new_name, new_code)
+        return new_prompt
 
     async def _on_mark_finished() -> None:
         asyncio.create_task(_close_after_reply(1.8))
@@ -437,6 +629,34 @@ async def handle_job(ctx: Any) -> None:
     class HeadroomVoiceAgent(Agent):
         def __init__(self, instructions: str, tools: list[Any]) -> None:
             super().__init__(instructions=instructions, tools=tools)
+
+        async def on_user_turn_completed(self, turn_ctx: Any, new_message: Any) -> None:
+            # Reset spoken tracker for the new turn, and perform same-turn language switching
+            # synchronously before LLM generation starts (zero race with preemptive_generation).
+            state.last_turn_spoke = False
+            if not (state.auto_detect_language_switch and state.allow_language_switch):
+                return
+            raw_txt = getattr(new_message, "text_content", "") or ""
+            if callable(raw_txt):
+                raw_txt = raw_txt()
+            text = clean_stt_text(str(raw_txt or ""))
+            if not text:
+                return
+            detected = detect_spoken_language(
+                text,
+                current_code=state.language_code,
+                supported_languages=state.supported_languages,
+                entity_words=state.entity_words,
+                recent_caller_turns=[*state.caller_turns, text],
+                allow_auto=True,
+            )
+            if detected and detected != state.language_code:
+                new_name = code_to_lang(detected)
+                state.language_code = detected
+                state.language_name = new_name
+                new_prompt = await _on_switch_language(detected, new_name)
+                if new_prompt:
+                    replace_system_prompt(turn_ctx, new_prompt)
 
         async def stt_node(self, audio: AsyncIterable[Any], model_settings: Any) -> AsyncIterable[Any]:
             async def _tap() -> AsyncIterable[Any]:
@@ -447,25 +667,28 @@ async def handle_job(ctx: Any) -> None:
                     yield frame
 
             async for ev in Agent.default.stt_node(self, _tap(), model_settings):
+                alts = getattr(ev, "alternatives", None)
+                if alts:
+                    cleaned = clean_stt_text(getattr(alts[0], "text", "") or "")
+                    if not cleaned:
+                        continue
+                    alts[0].text = cleaned
+                    ev_type = str(getattr(ev, "type", "") or "").upper()
+                    is_final = "FINAL" in ev_type
+                    if ("INTERIM" in ev_type or is_final) and played_matcher.echoes(cleaned, final=is_final):
+                        continue
                 yield ev
 
         async def tts_node(self, text: AsyncIterable[str], model_settings: Any) -> AsyncIterable[Any]:
-            async def _guarded() -> AsyncIterable[str]:
-                async for chunk in text:
-                    cleaned = speakable(chunk)
-                    if not cleaned:
-                        continue
-                    if is_off_language_english(
-                        cleaned,
-                        active_lang_code=state.language_code,
-                        entity_words=entity_words,
-                        finished=state.finished,
-                    ):
-                        log.info("Dropped off-language English chunk on %s (active=%s)", call_id, state.language_code)
-                        continue
-                    yield cleaned
-
-            async for audio_frame in Agent.default.tts_node(self, _guarded(), model_settings):
+            clause_stream = iter_tts_clauses(
+                text,
+                active_lang_code_fn=lambda: state.language_code,
+                entity_words=state.entity_words,
+                finished_fn=lambda: state.finished,
+                first_clause_chars=first_clause_chars,
+                subsequent_clause_chars=75,
+            )
+            async for audio_frame in Agent.default.tts_node(self, clause_stream, model_settings):
                 yield audio_frame
 
     tools = build_call_tools(
@@ -478,20 +701,41 @@ async def handle_job(ctx: Any) -> None:
         on_mark_finished=_on_mark_finished,
     )
     agent = HeadroomVoiceAgent(instructions=str(bundle["system_prompt"]), tools=tools)
-    session = AgentSession(
-        vad=_build_vad(vm),
-        stt=_build_stt(vm, company_name=str(ident.get("spoken_company_name") or ""), agent_name=agent_label),
-        llm=_build_llm(vm),
-        tts=_build_tts(vm),
-        min_endpointing_delay=float(vm.get("endpointing_min_delay") or 0.05),
-        max_endpointing_delay=float(vm.get("endpointing_max_delay") or 0.90),
-        min_interruption_duration=float(vm.get("interrupt_min_seconds") or 0.70),
-        min_interruption_words=int(vm.get("interrupt_min_words") or 2),
-        resume_false_interruption=bool(vm.get("resume_false_interruption", False)),
-        false_interruption_timeout=float(vm.get("false_interruption_timeout") or 1.50),
-        preemptive_generation=bool(vm.get("preemptive_generation", True)),
-        user_away_timeout=float(vm.get("user_away_timeout") or 10.0),
-    )
+
+    # Reuse prewarmed Silero VAD when available to avoid cold ONNX load per call.
+    proc_userdata = getattr(getattr(ctx, "proc", None), "userdata", None)
+    vad = proc_userdata.get("vad") if isinstance(proc_userdata, dict) else None
+    if vad is not None and hasattr(vad, "update_options"):
+        vad.update_options(
+            min_silence_duration=max(0.25, float(vm.get("vad_min_silence") or 0.30)),
+            min_speech_duration=float(vm.get("vad_min_speech") or 0.25),
+            activation_threshold=float(vm.get("vad_threshold") or 0.80),
+        )
+    else:
+        vad = _build_vad(vm)
+
+    session_kwargs: dict[str, Any] = {
+        "vad": vad,
+        "stt": _build_stt(vm, company_name=str(ident.get("spoken_company_name") or ""), agent_name=agent_label),
+        "llm": _build_llm(vm),
+        "tts": _build_tts(vm),
+        "user_away_timeout": float(vm.get("user_away_timeout") or 10.0),
+        "aec_warmup_duration": float(vm.get("aec_warmup_duration") or 0.5),
+        "turn_handling": build_turn_handling(vm),
+    }
+    try:
+        from livekit.agents.types import APIConnectOptions
+        from livekit.agents.voice.agent_session import SessionConnectOptions
+
+        session_kwargs["conn_options"] = SessionConnectOptions(
+            llm_conn_options=APIConnectOptions(
+                max_retry=2, retry_interval=0.3, timeout=14.0, liveness_timeout=8.0
+            )
+        )
+    except Exception:
+        pass
+
+    session = AgentSession(**session_kwargs)
     session_ref["agent"] = agent
     session_ref["session"] = session
 
@@ -500,9 +744,7 @@ async def handle_job(ctx: Any) -> None:
         metric = getattr(ev, "metrics", None)
         if metric is None:
             return
-        total_ms = usage.observe(metric)
-        if total_ms and turns_log and turns_log[-1].get("speaker") == "agent":
-            turns_log[-1]["ttft_ms"] = total_ms
+        usage.observe(metric)
 
     @session.on("conversation_item_added")
     def _on_item(ev: Any) -> None:
@@ -530,18 +772,32 @@ async def handle_job(ctx: Any) -> None:
             interrupted = bool(getattr(item, "interrupted", False))
             if interrupted:
                 state.interrupted_turns += 1
+            state.last_turn_spoke = True
             state.agent_turns.append(text)
-            turns_log.append(
-                {
-                    "speaker": "agent",
-                    "label": agent_label,
-                    "language": state.language_code,
-                    "text": text,
-                    "interrupted": interrupted,
-                    "at": now_w,
-                    "until": now_w,
-                }
-            )
+            item_metrics = getattr(item, "metrics", None)
+            turn_ms = extract_turn_latency_ms(item_metrics)
+            entry: dict[str, Any] = {
+                "speaker": "agent",
+                "label": agent_label,
+                "language": state.language_code,
+                "text": text,
+                "interrupted": interrupted,
+                "at": now_w,
+                "until": now_w,
+            }
+            if turn_ms is not None:
+                entry["ttft_ms"] = turn_ms
+            turns_log.append(entry)
+
+    @session.on("function_tools_executed")
+    def _on_tools_executed(ev: Any) -> None:
+        if should_cancel_tool_reply(
+            getattr(ev, "function_calls", None),
+            getattr(ev, "function_call_outputs", None),
+            spoke_text=state.last_turn_spoke,
+            single_turn_enabled=bool(orch.get("single_turn_state_tools", True)),
+        ) and hasattr(ev, "cancel_tool_reply"):
+            ev.cancel_tool_reply()
 
     @session.on("user_state_changed")
     def _on_user_state(ev: Any) -> None:
@@ -569,6 +825,17 @@ async def handle_job(ctx: Any) -> None:
         closed_evt.set()
 
     try:
+        opening = resolve_opening_text(bp, state.language_name, variables)
+        synth_task = asyncio.create_task(_synthesize_opening(session_kwargs["tts"], opening)) if opening else None
+        room_opts_kwargs: dict[str, Any] = {
+            "audio_input": room_io.AudioInputOptions(
+                noise_cancellation=audio_filter,
+                frame_size_ms=10 if audio_filter is not None else 50,
+                auto_gain_control=bool(vm.get("auto_gain_control", False)),
+            ),
+        }
+        if played_output is not None and hasattr(room_io, "TextOutputOptions"):
+            room_opts_kwargs["text_output"] = room_io.TextOutputOptions(next_in_chain=played_output)
         await session.start(
             agent=agent,
             room=ctx.room,
@@ -579,16 +846,22 @@ async def handle_job(ctx: Any) -> None:
                 "transcript": False,
                 "constant_bit_rate": True,
             },
-            room_options=room_io.RoomOptions(
-                audio_input=room_io.AudioInputOptions(
-                    auto_gain_control=bool(vm.get("auto_gain_control", False)),
-                ),
-            ),
+            room_options=room_io.RoomOptions(**room_opts_kwargs),
         )
 
-        opening = resolve_opening_text(bp, state.language_name, variables)
         if opening:
-            await session.say(opening, allow_interruptions=True)
+            opening_frames = None
+            if synth_task is not None:
+                try:
+                    opening_frames = await asyncio.wait_for(synth_task, timeout=1.5)
+                except asyncio.TimeoutError:
+                    synth_task.cancel()
+                except Exception:
+                    opening_frames = None
+            say_kwargs: dict[str, Any] = {"allow_interruptions": bool(vm.get("allow_interrupt_opening", False))}
+            if opening_frames:
+                say_kwargs["audio"] = _iter_frames(opening_frames)
+            await session.say(opening, **say_kwargs)
 
         # Wait until session ends or caller hangs up.
         await closed_evt.wait()

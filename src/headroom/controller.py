@@ -635,18 +635,20 @@ class FleetController:
 
         node_states = {s.node_id: s for s in await asyncio.to_thread(self.store.list_nodes, node_order)}
 
-        # 1) Warm floor startup (skipped cleanly during full_shutdown).
+        # 1) Warm floor startup (skipped cleanly during full_shutdown or for cordoned/admin_draining nodes).
         if not full_shutdown and (in_service or effective_min_warm > 0):
             for warm_node in self.config.nodes[:effective_min_warm]:
                 st = node_states.get(warm_node.id)
-                if st and st.power_state == "TERMINATED":
+                if st and st.power_state == "TERMINATED" and not st.admin_draining:
                     await self.ensure_started(warm_node, current, urgent=False, manage_power=manage_power)
 
-        # 2) Commission at most one unverified overflow node during service hours.
+        # 2) Commission at most one unverified, non-cordoned overflow node during service hours.
         if in_service and not full_shutdown and not any(t and not t.done() for t in self._qual_tasks.values()):
             unverified_overflow = [
                 n for n in self.config.nodes[effective_min_warm:]
-                if node_states.get(n.id) and not node_states[n.id].verified_fingerprint
+                if node_states.get(n.id)
+                and not node_states[n.id].verified_fingerprint
+                and not node_states[n.id].admin_draining
             ]
             if unverified_overflow and not any(
                 node_states[n.id].power_state in {"RUNNING", "STARTING"} for n in unverified_overflow
@@ -657,7 +659,7 @@ class FleetController:
         if not full_shutdown and urgent_demanded and (in_service or self.config.scaling.allow_off_hours_wake):
             for node in self.config.nodes:
                 st = node_states.get(node.id)
-                if st and st.power_state == "TERMINATED":
+                if st and st.power_state == "TERMINATED" and not st.admin_draining:
                     if await self.ensure_started(node, current, urgent=True, manage_power=manage_power):
                         break
 
@@ -677,7 +679,7 @@ class FleetController:
         if headroom_low:
             for node in self.config.nodes:
                 st = node_states.get(node.id)
-                if st and st.power_state == "TERMINATED":
+                if st and st.power_state == "TERMINATED" and not st.admin_draining:
                     if await self.ensure_started(node, current, urgent=True, manage_power=manage_power):
                         break
 
@@ -708,7 +710,7 @@ class FleetController:
                         urgent_targets.add(node.id)
                         prewarm_keep_targets.add(node.id)
 
-                    if state.power_state == "TERMINATED" and (urgent or prewarm_needed):
+                    if state.power_state == "TERMINATED" and not state.admin_draining and (urgent or prewarm_needed):
                         started = await self.ensure_started(node, current, urgent=urgent, manage_power=manage_power)
                         if started:
                             await asyncio.to_thread(self.store.set_node_timers, node.id, current, armed=False)

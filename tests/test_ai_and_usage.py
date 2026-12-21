@@ -82,13 +82,17 @@ async def test_studio_copilot_and_analyze_call_log_usage(tmp_path: Path) -> None
     assert cop["usage"]["input_tokens"] == 1100
     assert cop["validation_errors"] == []
 
-    ana = await ai.analyze_call(app_id="marketing", tenant_id="t1", body={"transcript": [{"speaker": "caller", "text": "Send 10 units"}], "output_schema": {"qty": "int"}})
+    ana = await ai.analyze_call(app_id="marketing", tenant_id="t1", body={"call_id": "mkt_retry_1", "transcript": [{"speaker": "caller", "text": "Send 10 units"}], "output_schema": {"qty": "int"}})
     assert ana["extracted_data"] == {"qty": 10}
     assert ana["outcome"] == "QUALIFIED"
 
+    # Guard #4 regression: retrying analyze_call with the same call_id must accumulate usage cleanly (zero IntegrityError/502).
+    ana_retry = await ai.analyze_call(app_id="marketing", tenant_id="t1", body={"call_id": "mkt_retry_1", "transcript": [{"speaker": "caller", "text": "Send 10 units"}], "output_schema": {"qty": "int"}})
+    assert ana_retry["outcome"] == "QUALIFIED"
+
     summary = summarize_usage_rows(pstore.usage_summary(app_id="marketing", tenant_id="t1"))
-    assert summary["totals"]["llm_input_tokens"] == 1400
+    assert summary["totals"]["llm_input_tokens"] == 1700
     assert summary["totals"]["llm_cached_tokens"] == 500
-    assert summary["totals"]["llm_output_tokens"] == 120
+    assert summary["totals"]["llm_output_tokens"] == 170
     assert summary["totals"]["estimated_cost_inr"] > 0
     store.close()

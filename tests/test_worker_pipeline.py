@@ -356,3 +356,147 @@ async def test_wait_for_sip_participant_and_outbound_missing_sip_abort(monkeypat
     assert payload_arg["usage"] == {}
     fake_control.close.assert_awaited_once()
     ctx.delete_room.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_indic_switch_regex_auto_detect_and_guard_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.worker.evidence import iter_tts_clauses
+    from headroom.worker.language import detect_spoken_language, requested_language
+    from headroom.worker.session import (
+        _build_stt,
+        _build_tts,
+        build_turn_handling,
+        extract_turn_latency_ms,
+        replace_system_prompt,
+    )
+    from headroom.worker.tools import should_cancel_tool_reply
+
+    # Indic combining-mark standalone mentions must all match (and negations must be ignored).
+    assert requested_language("తెలుగు.") == "te"
+    assert requested_language("తెలుగు") == "te"
+    assert requested_language("తెలుగులో మాట్లాడండి") == "te"
+    assert requested_language("हिंदी.") == "hi"
+    assert requested_language("हिंदी में बोलो") == "hi"
+    assert requested_language("हिन्दी.") == "hi"
+    assert requested_language("ఇంగ్లీష్.") == "en"
+    assert requested_language("தமிழ்.") == "ta"
+    assert requested_language("മലയാളം.") == "ml"
+    assert requested_language("ಕನ್ನಡ.") == "kn"
+    assert requested_language("తెలుగు వద్దు") is None
+    assert requested_language("not Telugu please") is None
+
+    # Exact Call #1 sequence: Turn 1 "Okay." then Turn 2 Telugu must auto-switch immediately when auto_detect=True.
+    assert detect_spoken_language(
+        "ఇంకా మాట్లాడతారా అండీ.",
+        current_code="en",
+        supported_languages=["English", "Telugu", "Hindi"],
+        recent_caller_turns=["Okay.", "ఇంకా మాట్లాడతారా అండీ."],
+        allow_auto=True,
+    ) == "te"
+    # Unsupported script (Malayalam not in narrowed ["English","Telugu","Hindi"]) must NOT flip.
+    assert detect_spoken_language(
+        "എവി എല്ലാം ഉള്ള സാഹചര്യം.",
+        current_code="te",
+        supported_languages=["English", "Telugu", "Hindi"],
+        allow_auto=True,
+    ) is None
+    # Loanword immunity: "Automobile parts." / "OK Honda order" stay in Telugu.
+    assert detect_spoken_language(
+        "Automobile parts.",
+        current_code="te",
+        supported_languages=["English", "Telugu", "Hindi"],
+        entity_words={"Honda Activa"},
+        allow_auto=True,
+    ) is None
+    # Sustained English (4+ substantive words) switches smoothly to English.
+    assert detect_spoken_language(
+        "Can you explain your wholesale shipping policy clearly?",
+        current_code="te",
+        supported_languages=["English", "Telugu", "Hindi"],
+        allow_auto=True,
+    ) == "en"
+
+    # Guard #2: 28-char opening clause starting with English brand/product loanwords must NOT be stripped.
+    assert is_off_language_english(
+        "Honda Activa OEM parts",
+        active_lang_code="te",
+        entity_words={"Honda Activa"},
+        finished=False,
+    ) is False
+    assert is_off_language_english(
+        "OK అండీ, తప్పకుండా చెప్తాను",
+        active_lang_code="te",
+        entity_words=set(),
+        finished=False,
+    ) is False
+
+    # Clause chunker: fast opening flush (~28 chars), leaked code cutoff, fallback on full English drift.
+    async def _gen(items: list[str]):
+        for x in items:
+            yield x
+
+    out = [
+        c
+        async for c in iter_tts_clauses(
+            _gen(["అలాగే అండీ, ", "మా దగ్గర అన్ని బ్రాండ్ల ", "స్పేర్ పార్ట్స్ ఉన్నాయి. functions.end_call()"]),
+            active_lang_code_fn=lambda: "te",
+            first_clause_chars=28,
+        )
+    ]
+    assert out[0].startswith("అలాగే అండీ,")
+    assert all("functions.end_call" not in c for c in out)
+
+    # Guard #3: never cancel Round 2 if agent produced no spoken text OR switch_language succeeded.
+    sw_call = [SimpleNamespace(name="switch_language")]
+    assert should_cancel_tool_reply(sw_call, [SimpleNamespace(output='{"ok": true, "switched": true}')], spoke_text=True) is False
+    cap_call = [SimpleNamespace(name="capture_field")]
+    assert should_cancel_tool_reply(cap_call, [SimpleNamespace(output='{"ok": true}')], spoke_text=False) is False
+    assert should_cancel_tool_reply(cap_call, [SimpleNamespace(output='{"ok": true}')], spoke_text=True) is True
+    wh_call = [SimpleNamespace(name="register_enquiry")]
+    assert should_cancel_tool_reply(wh_call, [SimpleNamespace(output='{"ok": true}')], spoke_text=True) is False
+
+    # SmallestAI TTS max_buffer_delay_ms + 16kHz & OpenAI STT server_vad wiring.
+    tts_kwargs: dict = {}
+    stt_kwargs: dict = {}
+
+    class _CapTTS:
+        def __init__(self, **kw):
+            tts_kwargs.update(kw)
+
+    class _CapSTT:
+        def __init__(self, **kw):
+            stt_kwargs.update(kw)
+
+    monkeypatch.setenv("SMALLEST_TTS_VOICE_ID", "voice_abc123")
+    monkeypatch.setitem(
+        sys.modules,
+        "livekit.plugins",
+        SimpleNamespace(smallestai=SimpleNamespace(TTS=_CapTTS), openai=SimpleNamespace(STT=_CapSTT)),
+    )
+    _build_tts({"tts_model": "lightning_v3.1_pro", "tts_max_buffer_ms": 100, "tts_sample_rate": 16000})
+    assert tts_kwargs["max_buffer_delay_ms"] == 100
+    assert "max_buffer_flush_ms" not in tts_kwargs
+    assert tts_kwargs["sample_rate"] == 16000
+
+    _build_stt(
+        {"default_language": "English", "supported_languages": ["English", "Telugu", "Hindi"], "openai_stt_prefix_ms": 250, "openai_stt_silence_ms": 90},
+        company_name="Acme",
+        agent_name="Ria",
+    )
+    assert stt_kwargs["turn_detection"] == {
+        "type": "server_vad",
+        "threshold": 0.5,
+        "prefix_padding_ms": 250,
+        "silence_duration_ms": 90,
+    }
+    assert stt_kwargs["language"] == ["en", "te", "hi"]
+
+    th = build_turn_handling({})
+    assert th["endpointing"]["min_delay"] == 0.15
+    assert extract_turn_latency_ms({"e2e_latency": 0.642}) == 642.0
+    assert extract_turn_latency_ms({"llm_node_ttft": 0.31, "tts_node_ttfb": 0.19}) == 500.0
+
+    sys_item = SimpleNamespace(role="system", content=["Old English prompt"])
+    turn_ctx = SimpleNamespace(items=[sys_item])
+    assert replace_system_prompt(turn_ctx, "New Telugu prompt") is True
+    assert sys_item.content == ["New Telugu prompt"]

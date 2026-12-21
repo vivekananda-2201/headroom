@@ -10,12 +10,33 @@ from headroom.worker.session import handle_job
 log = logging.getLogger("headroom.worker.main")
 
 
+def prewarm(proc: object) -> None:
+    """Preload Silero VAD and heavy plugin modules once per child process to avoid answer-time stalls."""
+    try:
+        from livekit.plugins import openai as _openai_plugin  # noqa: F401
+        from livekit.plugins.openai import utils as _openai_utils  # noqa: F401
+        from livekit.plugins import silero
+        from livekit.plugins import smallestai as _smallest_plugin  # noqa: F401
+
+        userdata = getattr(proc, "userdata", None)
+        if isinstance(userdata, dict):
+            userdata["vad"] = silero.VAD.load(
+                min_silence_duration=0.30,
+                min_speech_duration=0.25,
+                activation_threshold=0.80,
+                force_cpu=True,
+            )
+    except Exception:
+        log.warning("Worker prewarm partially skipped", exc_info=True)
+
+
 def main() -> None:
     from livekit.agents import WorkerOptions, cli
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     opts = WorkerOptions(
         entrypoint_fnc=handle_job,
+        prewarm_fnc=prewarm,
         agent_name=os.getenv("HEADROOM_AGENT_NAME", "headroom-voice"),
         port=int(os.getenv("HEADROOM_WORKER_PORT", "8085")),
         ws_url=os.getenv("LIVEKIT_URL", "ws://127.0.0.1:7880"),
