@@ -25,7 +25,11 @@ from headroom.worker.evidence import (
     is_passive_invitation,
     iter_tts_clauses,
 )
-from headroom.worker.language import build_stt_keywords, build_stt_languages, detect_spoken_language
+from headroom.worker.language import (
+    build_stt_keywords,
+    detect_spoken_language,
+    stt_languages_for_active,
+)
 from headroom.worker.metrics import UsageCollector
 from headroom.worker.recording import read_recording_bytes, timed, transcribe_backup_wav, wav_bytes
 from headroom.worker.tools import CallRuntimeState, build_call_tools, should_cancel_tool_reply
@@ -195,7 +199,13 @@ def _build_stt(vm: dict[str, Any], *, company_name: str, agent_name: str) -> Any
 
     default_lang = str(vm.get("default_language") or "English")
     supported = list(vm.get("supported_languages") or [default_lang])
-    stt_langs = build_stt_languages(default_lang, supported)
+    stt_langs = stt_languages_for_active(
+        lang_to_code(default_lang, default="en"),
+        default_language=default_lang,
+        supported_languages=supported,
+        auto_detect=bool(vm.get("auto_detect_language_switch", False)),
+        allow_switch=bool(vm.get("allow_language_switch", True)),
+    )
     keywords = build_stt_keywords(
         company_name=company_name,
         agent_name=agent_name,
@@ -245,21 +255,43 @@ def _build_tts(vm: dict[str, Any]) -> Any:
     )
 
 
+_VAD_PRESETS: dict[str, tuple[float, float]] = {
+    "fast": (0.25, 0.70),
+    "balanced": (0.30, 0.90),
+    "patient": (0.50, 1.80),
+}
+
+
+def resolve_vad_timings(vm: dict[str, Any]) -> tuple[float, float]:
+    """Resolve (min_silence_duration, endpointing_max_delay) honoring vad_preset."""
+    preset = str(vm.get("vad_preset") or "").strip().lower()
+    if preset in _VAD_PRESETS:
+        return _VAD_PRESETS[preset]
+    min_sil = float(vm["vad_min_silence"]) if vm.get("vad_min_silence") is not None else 0.30
+    max_delay = float(vm["endpointing_max_delay"]) if vm.get("endpointing_max_delay") is not None else 0.90
+    return max(0.25, min_sil), max(0.30, max_delay)
+
+
 def build_turn_handling(vm: dict[str, Any]) -> dict[str, Any]:
     """Build LiveKit Agents v1.9+ turn_handling dict (replacing deprecated flat kwargs)."""
     preemptive_gen = bool(vm.get("preemptive_generation", True))
+    _, max_delay = resolve_vad_timings(vm)
+    min_dur = float(vm["interrupt_min_seconds"]) if vm.get("interrupt_min_seconds") is not None else 0.70
+    false_timeout = float(vm["false_interruption_timeout"]) if vm.get("false_interruption_timeout") is not None else 1.50
+    min_ep = float(vm["endpointing_min_delay"]) if vm.get("endpointing_min_delay") is not None else 0.15
+    min_words = int(vm["interrupt_min_words"]) if vm.get("interrupt_min_words") is not None else 2
     return {
         "turn_detection": "vad",
         "endpointing": {
-            "min_delay": float(vm.get("endpointing_min_delay") if vm.get("endpointing_min_delay") is not None else 0.15),
-            "max_delay": float(vm.get("endpointing_max_delay") or 0.90),
+            "min_delay": min_ep,
+            "max_delay": max_delay,
         },
         "interruption": {
             "mode": "vad",
-            "min_duration": float(vm.get("interrupt_min_seconds") or 0.70),
-            "min_words": int(vm.get("interrupt_min_words") if vm.get("interrupt_min_words") is not None else 2),
+            "min_duration": min_dur,
+            "min_words": min_words,
             "resume_false_interruption": bool(vm.get("resume_false_interruption", False)),
-            "false_interruption_timeout": float(vm.get("false_interruption_timeout") or 1.50),
+            "false_interruption_timeout": false_timeout,
         },
         "preemptive_generation": {
             "enabled": preemptive_gen,
@@ -457,11 +489,13 @@ def _build_vad(vm: dict[str, Any]) -> Any:
     from livekit.plugins import silero
 
     # livekit-agents TurnDetector enforces min_silence_duration >= 0.25s.
-    min_silence = max(0.25, float(vm.get("vad_min_silence") or 0.30))
+    min_silence, _ = resolve_vad_timings(vm)
+    min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.25
+    threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.80
     return silero.VAD.load(
-        min_speech_duration=float(vm.get("vad_min_speech") or 0.25),
+        min_speech_duration=min_speech,
         min_silence_duration=min_silence,
-        activation_threshold=float(vm.get("vad_threshold") or 0.80),
+        activation_threshold=threshold,
         force_cpu=True,
     )
 
@@ -615,12 +649,26 @@ async def handle_job(ctx: Any) -> None:
         except Exception:
             log.warning("Error during close_after_reply for %s", call_id)
 
+    stt_engine = _build_stt(vm, company_name=str(ident.get("spoken_company_name") or ""), agent_name=agent_label)
+
     async def _on_switch_language(new_code: str, new_name: str) -> str:
+        stt_langs = stt_languages_for_active(
+            new_code,
+            default_language=default_lang,
+            supported_languages=state.supported_languages,
+            auto_detect=state.auto_detect_language_switch,
+            allow_switch=state.allow_language_switch,
+        )
+        if hasattr(stt_engine, "update_options"):
+            try:
+                stt_engine.update_options(language=stt_langs if len(stt_langs) > 1 else stt_langs[0])
+            except Exception:
+                log.warning("Failed updating STT language to %s for %s", stt_langs, call_id)
         new_prompt = compile_system_prompt(bp, variables, caller_history, active_language=new_name)
         agent_obj = session_ref.get("agent")
         if agent_obj is not None:
             await agent_obj.update_instructions(new_prompt)
-        log.info("Language switched for %s -> %s (%s)", call_id, new_name, new_code)
+        log.info("Language switched for %s -> %s (%s) [stt=%s]", call_id, new_name, new_code, stt_langs)
         return new_prompt
 
     async def _on_mark_finished() -> None:
@@ -705,18 +753,21 @@ async def handle_job(ctx: Any) -> None:
     # Reuse prewarmed Silero VAD when available to avoid cold ONNX load per call.
     proc_userdata = getattr(getattr(ctx, "proc", None), "userdata", None)
     vad = proc_userdata.get("vad") if isinstance(proc_userdata, dict) else None
+    min_silence, _ = resolve_vad_timings(vm)
+    min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.25
+    threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.80
     if vad is not None and hasattr(vad, "update_options"):
         vad.update_options(
-            min_silence_duration=max(0.25, float(vm.get("vad_min_silence") or 0.30)),
-            min_speech_duration=float(vm.get("vad_min_speech") or 0.25),
-            activation_threshold=float(vm.get("vad_threshold") or 0.80),
+            min_silence_duration=min_silence,
+            min_speech_duration=min_speech,
+            activation_threshold=threshold,
         )
     else:
         vad = _build_vad(vm)
 
     session_kwargs: dict[str, Any] = {
         "vad": vad,
-        "stt": _build_stt(vm, company_name=str(ident.get("spoken_company_name") or ""), agent_name=agent_label),
+        "stt": stt_engine,
         "llm": _build_llm(vm),
         "tts": _build_tts(vm),
         "user_away_timeout": float(vm.get("user_away_timeout") or 10.0),
@@ -788,6 +839,16 @@ async def handle_job(ctx: Any) -> None:
             if turn_ms is not None:
                 entry["ttft_ms"] = turn_ms
             turns_log.append(entry)
+
+    @session.on("agent_false_interruption")
+    def _on_false_interruption(ev: Any) -> None:
+        state.false_interrupts += 1
+        log.info(
+            "False interruption on %s resumed=%s (count=%d)",
+            call_id,
+            getattr(ev, "resumed", None),
+            state.false_interrupts,
+        )
 
     @session.on("function_tools_executed")
     def _on_tools_executed(ev: Any) -> None:

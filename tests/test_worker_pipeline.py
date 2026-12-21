@@ -575,3 +575,105 @@ def test_end_call_blocks_premature_first_exchange_and_bare_thanks() -> None:
         agent_turns=["Hello!", "ఎప్పుడు కడతారు అండీ?"],
     )
     assert evaluate_end_call_guard(st_col, outcome="PROMISE-TO-PAY", claim_guards={})[0] is True
+
+
+def test_stt_active_scoping_regional_switch_guard_and_barge_in_presets() -> None:
+    from headroom.blueprint import normalize_blueprint, validate_blueprint
+    from headroom.worker.language import (
+        detect_spoken_language,
+        requested_language,
+        stt_languages_for_active,
+    )
+    from headroom.worker.session import build_turn_handling, resolve_vad_timings
+
+    # Active STT scoping locks regional calls to [lang, "en"], preventing Telugu->Hindi drift.
+    assert stt_languages_for_active(
+        "te", default_language="English", supported_languages=["English", "Telugu", "Hindi"], auto_detect=True
+    ) == ["te", "en"]
+    assert stt_languages_for_active(
+        "hi", default_language="English", supported_languages=["English", "Telugu", "Hindi"], auto_detect=True
+    ) == ["hi", "en"]
+    assert stt_languages_for_active(
+        "en", default_language="English", supported_languages=["English", "Telugu", "Hindi"], auto_detect=True
+    ) == ["en", "te", "hi"]
+    assert stt_languages_for_active(
+        "en", default_language="English", supported_languages=["English", "Telugu", "Hindi"], auto_detect=False, allow_switch=False
+    ) == ["en"]
+
+    # Local per-clause negation & complaint/meta-question guards.
+    assert requested_language("తెలుగు మాట్లాడండి ప్లీజ్, నాకు ఇంగ్లీష్ రాదు.") == "te"
+    assert requested_language("నాకు హిందీ రాదు, తెలుగులో మాట్లాడండి") == "te"
+    assert requested_language("హిందీ వద్దు తెలుగులో చెప్పండి") == "te"
+    assert requested_language("తెలుగు మాట్లాడండి, హిందీ వద్దు") == "te"
+    assert requested_language("హిందీలో ఎందుకు మాట్లాడుతున్నారు?") is None
+    assert requested_language("హిందీలో మాట్లాడనా…") is None
+    assert requested_language("Why are you speaking Hindi?") is None
+    assert requested_language("Stop speaking Hindi") is None
+    assert requested_language("हिंदी क्यों बोल रहे हो?") is None
+    assert requested_language("क्या आप तेलुगु में बात कर सकते हैं?") == "te"
+    assert requested_language("हिंदी में बोलिए") == "hi"
+
+    # Single Devanagari mis-transcription during an active Telugu call must NOT flip language.
+    assert detect_spoken_language(
+        "मेरा दोनों प्रोडक्ट डिटेल्स भेजा।",
+        current_code="te",
+        supported_languages=["English", "Telugu", "Hindi"],
+        recent_caller_turns=["తెలుగు మాట్లాడండి ప్లీజ్", "मेरा दोनों प्रोडक्ट डिटेल्स भेजा।"],
+        allow_auto=True,
+    ) is None
+    # Two consecutive Hindi turns DO switch smoothly.
+    assert detect_spoken_language(
+        "मुझे बाइक के पार्ट्स चाहिए।",
+        current_code="te",
+        supported_languages=["English", "Telugu", "Hindi"],
+        recent_caller_turns=["आपसे कुछ पूछना है।", "मुझे बाइक के पार्ट्स चाहिए।"],
+        allow_auto=True,
+    ) == "hi"
+    # Explicit request switches in 1 turn even between regional languages.
+    assert detect_spoken_language(
+        "हिंदी में बोलिए",
+        current_code="te",
+        supported_languages=["English", "Telugu", "Hindi"],
+        recent_caller_turns=["తెలుగులో చెప్పండి", "हिंदी में बोलिए"],
+        allow_auto=True,
+    ) == "hi"
+
+    # vad_preset & barge-in turn_handling honoring explicit 0 and custom bounds.
+    assert resolve_vad_timings({"vad_preset": "fast"}) == (0.25, 0.70)
+    assert resolve_vad_timings({"vad_preset": "balanced"}) == (0.30, 0.90)
+    assert resolve_vad_timings({"vad_preset": "patient"}) == (0.50, 1.80)
+    assert resolve_vad_timings({"vad_preset": "custom", "vad_min_silence": 0.42, "endpointing_max_delay": 1.2}) == (0.42, 1.2)
+    th = build_turn_handling({
+        "vad_preset": "balanced",
+        "interrupt_min_words": 0,
+        "interrupt_min_seconds": 0.45,
+        "resume_false_interruption": True,
+        "false_interruption_timeout": 1.20,
+    })
+    assert th["interruption"] == {
+        "mode": "vad",
+        "min_duration": 0.45,
+        "min_words": 0,
+        "resume_false_interruption": True,
+        "false_interruption_timeout": 1.20,
+    }
+    assert th["endpointing"]["max_delay"] == 0.90
+
+    # Schema bounds catch invalid barge-in overrides cleanly.
+    bad_bp = normalize_blueprint({"voice_and_model": {"vad_threshold": 1.5, "interrupt_min_seconds": 0.05}})
+    errs = validate_blueprint(bad_bp)
+    assert any("vad_threshold" in e for e in errs)
+    assert any("interrupt_min_seconds" in e for e in errs)
+    good_bp = normalize_blueprint({
+        "voice_and_model": {
+            "vad_preset": "balanced",
+            "vad_threshold": 0.75,
+            "vad_min_speech": 0.25,
+            "vad_min_silence": 0.30,
+            "interrupt_min_seconds": 0.45,
+            "interrupt_min_words": 0,
+            "resume_false_interruption": True,
+            "false_interruption_timeout": 1.20,
+        }
+    })
+    assert validate_blueprint(good_bp) == []

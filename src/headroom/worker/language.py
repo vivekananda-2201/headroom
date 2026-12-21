@@ -7,10 +7,30 @@ from typing import Sequence
 
 from headroom.blueprint import CODE_TO_LANG_NAME, lang_to_code
 
-_NEGATION_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])(?:don't|do not|not in|not|no|stop)(?![A-Za-z0-9])|వద్దు|కాదు|नहीं|मत|ಬೇಡ|வேண்டாம்|വേണ്ട)",
+_LEFT_NEGATION_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:don't|do not|not in|not|no|stop|without|why|can't|cannot)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+_RIGHT_NEGATION_OR_COMPLAINT_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])(?:not|no|nahi|mat|why)(?![A-Za-z0-9])|"
+    r"వద్దు|కాదు|రాదు|రాట్లేదు|రావడం\s*లేదు|ఎందుకు|"
+    r"మాట్లాడనా|మాట్లాడాలా|మాట్లాడుతున్నారు|మాట్లాడుతున్నావు|మాట్లాడుతున్నావ్|అర్థం\s*కాలేదు|"
+    r"नहीं|नही|मत|क्यों|बोल\s*रहे|बोल\s*रही|नहीं\s*आती|नहीं\s*आता|"
+    r"ಬೇಡ|வேண்டாம்|വേണ്ട)",
+    re.IGNORECASE,
+)
+_CLAUSE_STOP_RE = re.compile(r"[,.;!?\u0964\n]")
+
+
+def _is_negated_or_complaint(text: str, start: int, end: int) -> bool:
+    left_raw = text[max(0, start - 28):start]
+    left_parts = _CLAUSE_STOP_RE.split(left_raw)
+    left = left_parts[-1] if left_parts else left_raw
+    if _LEFT_NEGATION_RE.search(left):
+        return True
+    right_raw = text[end:min(len(text), end + 36)]
+    right = _CLAUSE_STOP_RE.split(right_raw, maxsplit=1)[0]
+    return bool(_RIGHT_NEGATION_OR_COMPLAINT_RE.search(right))
 
 # Python `\b` treats Indic combining vowel signs (e.g. `ు`, `ీ`, `्`, `്`, `்`) as non-word characters,
 # so standalone `"తెలుగు."` or `"हिंदी."` fail `\b...\b`. Match ASCII and Indic forms with explicit boundaries.
@@ -91,13 +111,15 @@ def _substantive_english_words(text: str, entity_tokens: set[str]) -> list[str]:
 
 
 def requested_language(text: str) -> str | None:
-    """Detect explicit caller request to switch language across ASCII & Indic scripts, ignoring negations."""
+    """Detect explicit caller request to switch language, ignoring local negations & complaints."""
     raw = str(text or "").strip()
-    if not raw or _NEGATION_RE.search(raw):
+    if not raw:
         return None
     for code, patterns in _SWITCH_PATTERNS.items():
-        if any(pat.search(raw) for pat in patterns):
-            return code
+        for pat in patterns:
+            for m in pat.finditer(raw):
+                if not _is_negated_or_complaint(raw, m.start(), m.end()):
+                    return code
     return None
 
 
@@ -109,6 +131,42 @@ def build_stt_languages(default_language: str, supported_languages: list[str] | 
         if code and code in CODE_TO_LANG_NAME and code not in codes:
             codes.append(code)
     return codes or ["en"]
+
+
+def stt_languages_for_active(
+    active_code: str,
+    *,
+    default_language: str,
+    supported_languages: list[str] | None = None,
+    auto_detect: bool = False,
+    allow_switch: bool = True,
+) -> list[str]:
+    """Return STT language hints for the active turn language.
+
+    Locks active regional language + English so gpt-transcribe never confuses Telugu with Hindi
+    mid-call; keeps tenant list on English when switching/auto_detect is allowed so Turn-1 callers
+    can still transition cleanly into any supported regional language.
+    """
+    code = lang_to_code(active_code, default="en")
+    if code != "en":
+        return [code, "en"]
+    if auto_detect or allow_switch:
+        return build_stt_languages(default_language, supported_languages)
+    return ["en"]
+
+
+def _dominant_indic_script(text: str, current_code: str, allowed_codes: set[str]) -> str | None:
+    cur_count = len(_SCRIPT_PATTERNS[current_code].findall(text)) if current_code in _SCRIPT_PATTERNS else 0
+    best_code: str | None = None
+    best_count = 0
+    for code, pat in _SCRIPT_PATTERNS.items():
+        if code == current_code or (allowed_codes and code not in allowed_codes):
+            continue
+        cnt = len(pat.findall(text))
+        if cnt >= 4 and (cur_count == 0 or cnt >= cur_count * 2) and cnt > best_count:
+            best_code = code
+            best_count = cnt
+    return best_code
 
 
 def build_stt_keywords(
@@ -169,18 +227,14 @@ def detect_spoken_language(
     if not allow_auto:
         return None
 
-    # Regional script detection: pick dominant supported Indic script with >= 4 characters.
-    cur_count = len(_SCRIPT_PATTERNS[cur].findall(raw)) if cur in _SCRIPT_PATTERNS else 0
-    best_code: str | None = None
-    best_count = 0
-    for code, pat in _SCRIPT_PATTERNS.items():
-        if code == cur or (allowed_codes and code not in allowed_codes):
-            continue
-        cnt = len(pat.findall(raw))
-        if cnt >= 4 and (cur_count == 0 or cnt >= cur_count * 2) and cnt > best_count:
-            best_code = code
-            best_count = cnt
+    # Regional script detection: immediate from English; 2 consecutive turns between regional
+    # languages so one mis-transcribed utterance or overlap never flips Telugu -> Hindi.
+    best_code = _dominant_indic_script(raw, cur, allowed_codes)
     if best_code:
+        if cur != "en":
+            tail = [str(t or "").strip() for t in (recent_caller_turns or [raw])[-2:] if str(t or "").strip()]
+            if len(tail) < 2 or not all(_dominant_indic_script(t, cur, allowed_codes) == best_code for t in tail):
+                return None
         return best_code
 
     # Sustained English detection (never flip regional -> English on loanwords or mixed Indic turns).
