@@ -479,7 +479,7 @@ async def test_indic_switch_regex_auto_detect_and_guard_rules(monkeypatch: pytes
     assert tts_kwargs["sample_rate"] == 16000
 
     _build_stt(
-        {"default_language": "English", "supported_languages": ["English", "Telugu", "Hindi"], "openai_stt_prefix_ms": 250, "openai_stt_silence_ms": 90},
+        {"default_language": "English", "supported_languages": ["English", "Telugu", "Hindi"], "openai_stt_prefix_ms": 250, "openai_stt_silence_ms": 280},
         company_name="Acme",
         agent_name="Ria",
     )
@@ -487,9 +487,16 @@ async def test_indic_switch_regex_auto_detect_and_guard_rules(monkeypatch: pytes
         "type": "server_vad",
         "threshold": 0.5,
         "prefix_padding_ms": 250,
-        "silence_duration_ms": 90,
+        "silence_duration_ms": 280,
     }
     assert stt_kwargs["language"] == ["en", "te", "hi"]
+    # Guard against ultra-short 90ms silence fragmenting speech into hallucinated "Thank you." / "Bye.".
+    _build_stt(
+        {"default_language": "English", "supported_languages": ["English", "Telugu"], "openai_stt_silence_ms": 90},
+        company_name="Acme",
+        agent_name="Ria",
+    )
+    assert stt_kwargs["turn_detection"]["silence_duration_ms"] == 180
 
     th = build_turn_handling({})
     assert th["endpointing"]["min_delay"] == 0.15
@@ -500,3 +507,71 @@ async def test_indic_switch_regex_auto_detect_and_guard_rules(monkeypatch: pytes
     turn_ctx = SimpleNamespace(items=[sys_item])
     assert replace_system_prompt(turn_ctx, "New Telugu prompt") is True
     assert sys_item.content == ["New Telugu prompt"]
+
+
+def test_end_call_blocks_premature_first_exchange_and_bare_thanks() -> None:
+    # Exact replay 1: hrc_d55b17b0d98d — "Thank you." noise + Telugu question must NEVER hang up.
+    st1 = CallRuntimeState(
+        call_id="hrc_d55", direction="inbound", language_code="te", language_name="Telugu",
+        has_opening=True, min_pitch_turns=2,
+        caller_turns=["Thank you.", "తెలుగులో మాట్లాడుతారా?"],
+        agent_turns=["Hello! How may I assist you today?"],
+    )
+    ok, reason = evaluate_end_call_guard(st1, outcome="COMPLETED", claim_guards={})
+    assert ok is False and "Do NOT hang up" in reason
+
+    # Exact replay 2: hrc_ac91d8431fd7 — first overview answer must NEVER hang up on INFORMATION_PROVIDED.
+    st2 = CallRuntimeState(
+        call_id="hrc_ac9", direction="inbound", language_code="te", language_name="Telugu",
+        has_opening=True, min_pitch_turns=2,
+        caller_turns=["రియా, నాకు మీ కంపెనీ గురించి చెప్పండి."],
+        agent_turns=["Hello!", "మా కంపెనీ 1980 నుంచి పనిచేస్తోంది."],
+    )
+    ok2, _ = evaluate_end_call_guard(st2, outcome="INFORMATION_PROVIDED", claim_guards={})
+    assert ok2 is False
+
+    # Exact replay 3: hrc_f2b2b60ad869 — caller asking to buy spare parts must NEVER hang up.
+    st3 = CallRuntimeState(
+        call_id="hrc_f2b", direction="inbound", language_code="te", language_name="Telugu",
+        has_opening=True, min_pitch_turns=2,
+        caller_turns=["Hi Ria, మీ కంపెనీ గురించి చెప్పు.", "నేను TVS స్పేర్ పార్ట్స్ కొందాం అనుకుంటున్నా."],
+        agent_turns=["Hello!", "మేము TVS స్పేర్ పార్ట్స్ సరఫరా చేస్తాం."],
+    )
+    ok3, _ = evaluate_end_call_guard(st3, outcome="COMPLETED", claim_guards={})
+    assert ok3 is False
+
+    # Bare mid-call "Thank you." without explicit closing intent must NOT disconnect.
+    st_thanks = CallRuntimeState(
+        call_id="hrc_thx", direction="inbound", language_code="en", language_name="English",
+        has_opening=True, min_pitch_turns=1,
+        caller_turns=["Tell me about parts", "Thank you."],
+        agent_turns=["Hello!", "We supply two-wheeler parts.", "Which brand do you need?"],
+    )
+    ok_thx, _ = evaluate_end_call_guard(st_thanks, outcome="INFORMATION_PROVIDED", claim_guards={})
+    assert ok_thx is False
+
+    # Explicit English / Telugu goodbyes ARE accepted.
+    st_bye = CallRuntimeState(
+        call_id="hrc_bye", direction="inbound", language_code="en", language_name="English",
+        has_opening=True, min_pitch_turns=1,
+        caller_turns=["Tell me about parts", "Thanks, that's all, bye!"],
+        agent_turns=["Hello!", "We supply two-wheeler parts.", "Anything else?"],
+    )
+    assert evaluate_end_call_guard(st_bye, outcome="INFORMATION_PROVIDED", claim_guards={})[0] is True
+
+    st_te_bye = CallRuntimeState(
+        call_id="hrc_tebye", direction="inbound", language_code="te", language_name="Telugu",
+        has_opening=True, min_pitch_turns=1,
+        caller_turns=["సరే అండీ, ఇంకేం లేదు, ఉంటాను"],
+        agent_turns=["Hello!", "సరే అండీ, మీ వివరాలు ఇచ్చాను."],
+    )
+    assert evaluate_end_call_guard(st_te_bye, outcome="COMPLETED", claim_guards={})[0] is True
+
+    # Non-soft outcomes (DNC, Collection PROMISE-TO-PAY) stay unaffected.
+    st_col = CallRuntimeState(
+        call_id="hrc_col", direction="outbound", language_code="te", language_name="Telugu",
+        has_opening=True, min_pitch_turns=1,
+        caller_turns=["రేపు కడతాను"],
+        agent_turns=["Hello!", "ఎప్పుడు కడతారు అండీ?"],
+    )
+    assert evaluate_end_call_guard(st_col, outcome="PROMISE-TO-PAY", claim_guards={})[0] is True

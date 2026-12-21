@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import json
+import logging
+import re
 from typing import Any, Awaitable, Callable
+
+log = logging.getLogger("headroom.worker.tools")
 
 from headroom.blueprint import claim_guards_by_outcome, code_to_lang, lang_to_code
 from headroom.sandbox import ToolContext, execute_python_tool
@@ -28,6 +32,7 @@ class CallRuntimeState:
     entity_words: set[str] = field(default_factory=set)
     anti_premature_hangup: bool = True
     min_pitch_turns: int = 1
+    has_opening: bool = False
     verification_enabled: bool = False
     verification_skip_on_short_yes: bool = False
     verification_note: str = ""
@@ -93,24 +98,77 @@ def should_cancel_tool_reply(
     return True
 
 
+_SOFT_COMPLETION_OUTCOMES = frozenset(
+    {"COMPLETED", "INFORMATION_PROVIDED", "GENERAL_INQUIRY", "INTERESTED", "SUMMARY_ONLY"}
+)
+_EXPLICIT_CLOSING_RE = re.compile(
+    r"(?:\b(?:bye|goodbye|good\s+bye|bye\s+bye|nothing\s+else|that'?s\s+all|that\s+is\s+all|"
+    r"i'?m\s+done|we'?re\s+done|all\s+good\s+bye|no\s+more\s+questions?|hang\s+up|disconnect|"
+    r"end\s+the\s+call|talk\s+later|have\s+a\s+(?:good|nice)\s+day)\b|"
+    r"ఉంటాను|ఉంటానండి|ఉంటానండీ|ఇంకేం\s*లేదు|ఇంకేమీ\s*లేదు|ఏమీ\s*వద్దు|ఇంక\s*చాలు|చాలండీ|బై|"
+    r"बस\s*इतना|कुछ\s*और\s*नहीं|और\s*कुछ\s*नहीं|रखता\s*हूँ|रखती\s*हूँ|बाय|"
+    r"ಇನ್ನೇನಿಲ್ಲ|ಸಾಕು|ಇಡ್ತೀನಿ|ಬಾಯ್|"
+    r"வேற\s*ஒண்ணுமில்லை|போதும்|வைக்கிறேன்|"
+    r"വേറെ\s*ഒന്നുമില്ല|മതി|വെക്കുന്നു)",
+    re.IGNORECASE,
+)
+_CALLER_QUESTION_RE = re.compile(
+    r"(\?|\b(?:tell\s+me|what|which|how|when|where|why|can\s+you|could\s+you|do\s+you|want\s+to\s+buy|need)\b|"
+    r"చెప్పు|చెప్పండి|చెప్తారా|మాట్లాడుతారా|మాట్లాడగలరా|అవైలబుల్|ఉన్నాయా|కావాలి|కొందాం|ఏ\s+పార్ట్స్|"
+    r"बताइए|बताओ|बोलेंगे|बोल\s*सकते|चाहिए|क्या|कौन)",
+    re.IGNORECASE,
+)
+
+
+def caller_explicitly_closing(recent_turns: list[str]) -> bool:
+    """Return True only on clear caller closing/goodbye intent — never on bare 'Thank you.' or 'OK.'."""
+    for raw in recent_turns[-2:]:
+        text = str(raw or "").strip()
+        if text and _EXPLICIT_CLOSING_RE.search(text):
+            return True
+    return False
+
+
 def evaluate_end_call_guard(
     state: CallRuntimeState,
     *,
     outcome: str,
     claim_guards: dict[str, set[str]],
 ) -> tuple[bool, str]:
-    """Enforce anti-premature-hangup, question-wait, and succeeded_tools anti-hallucination gates."""
+    """Enforce anti-premature-hangup, caller-closing intent, question-wait, and claim-guard gates."""
     if not state.caller_turns:
         return False, "Wait for the caller to speak at least once before ending the call."
 
+    norm_out = str(outcome or "").strip().upper()
     last_agent = state.agent_turns[-1] if state.agent_turns else ""
+    last_caller = state.caller_turns[-1] if state.caller_turns else ""
+    substantive_agent_turns = max(0, len(state.agent_turns) - (1 if state.has_opening else 0))
+
     if state.anti_premature_hangup:
-        if state.verification_enabled and not state.verified and len(state.agent_turns) == 0:
+        if state.verification_enabled and not state.verified and substantive_agent_turns == 0:
             return False, "Complete caller verification and deliver the call purpose first."
-        if len(state.agent_turns) < state.min_pitch_turns and (not last_agent or is_passive_invitation(last_agent)):
-            return False, "Deliver the call purpose clearly before ending the call."
-        if last_agent and looks_like_question(last_agent) and len(state.caller_turns) < len(state.agent_turns):
+        if substantive_agent_turns < state.min_pitch_turns and (not last_agent or is_passive_invitation(last_agent)):
+            return False, "Do NOT hang up yet — deliver a substantive answer and ask one brief follow-up question."
+        if (
+            last_agent
+            and looks_like_question(last_agent)
+            and len(state.caller_turns) < substantive_agent_turns
+            and not _EXPLICIT_CLOSING_RE.search(last_caller)
+        ):
             return False, "Wait for the caller to answer your last question before ending the call."
+
+        # Neutral/soft outcomes must NEVER disconnect mid-conversation (e.g. after 1 answer or bare "Thank you.").
+        if norm_out in _SOFT_COMPLETION_OUTCOMES:
+            if _CALLER_QUESTION_RE.search(last_caller) and not _EXPLICIT_CLOSING_RE.search(last_caller):
+                return (
+                    False,
+                    "Do NOT hang up — the caller just asked a question or stated a need. Answer helpfully and continue.",
+                )
+            if not caller_explicitly_closing(state.caller_turns):
+                return (
+                    False,
+                    "Do NOT hang up yet — the caller has not said goodbye or finished. Keep helping naturally and ask one brief follow-up question.",
+                )
 
     missing = missing_claimed_tool(
         outcome=outcome,
@@ -118,7 +176,6 @@ def evaluate_end_call_guard(
         claim_guards=claim_guards,
     )
     if missing:
-        norm_out = str(outcome or "").strip().upper()
         if norm_out not in state.claim_guard_rejections:
             state.claim_guard_rejections.add(norm_out)
             names = ", ".join(sorted(missing))
@@ -379,6 +436,7 @@ def build_call_tools(
             outcome = str(raw_arguments.get("outcome") or "").strip()
             ok, reason = evaluate_end_call_guard(state, outcome=outcome, claim_guards=claim_guards)
             if not ok:
+                log.info("end_call REJECTED on %s outcome=%s reason=%s", state.call_id, outcome, reason)
                 return json.dumps({"ok": False, "rejected": True, "reason": reason})
             state.outcome = outcome or state.outcome or "COMPLETED"
             for key, val in (raw_arguments or {}).items():
@@ -386,6 +444,7 @@ def build_call_tools(
                     state.extracted_data[key] = val
             state.finished = True
             state.succeeded_tools.add("end_call")
+            log.info("end_call ACCEPTED on %s outcome=%s", state.call_id, state.outcome)
             await on_mark_finished()
             return json.dumps({"ok": True, "closing": True, "outcome": state.outcome})
 
@@ -394,7 +453,11 @@ def build_call_tools(
                 _end_call,
                 raw_schema={
                     "name": "end_call",
-                    "description": "End the call cleanly after completing the goal or hearing a decline/goodbye.",
+                    "description": (
+                        "End the call ONLY after the caller explicitly says goodbye / nothing else needed, "
+                        "opts out (DNC), declines clearly, or completes a confirmed closing. "
+                        "NEVER call after a single greeting, company overview, or bare 'Thank you'/'Okay'."
+                    ),
                     "parameters": end_call_schema,
                 },
             )

@@ -205,7 +205,7 @@ def _build_stt(vm: dict[str, Any], *, company_name: str, agent_name: str) -> Any
     options: dict[str, Any] = {}
     if stt_model.startswith("gpt-transcribe"):
         prefix_ms = max(100, min(int(vm.get("openai_stt_prefix_ms") or 250), 800))
-        silence_ms = max(40, min(int(vm.get("openai_stt_silence_ms") or 90), 600))
+        silence_ms = max(180, min(int(vm.get("openai_stt_silence_ms") or 280), 800))
         options["turn_detection"] = {
             "type": "server_vad",
             "threshold": 0.5,
@@ -603,7 +603,7 @@ async def handle_job(ctx: Any) -> None:
     played_matcher = PlayedTranscriptMatcher()
     played_output = _make_played_output(played_matcher)
     audio_filter = _make_noise_filter(vm)
-    first_clause_chars = int(vm.get("tts_first_clause_chars") or 28)
+    first_clause_chars = int(vm.get("tts_first_clause_chars") or 18)
 
     async def _close_after_reply(sip_drain_seconds: float = 1.8) -> None:
         if state.closing:
@@ -821,11 +821,18 @@ async def handle_job(ctx: Any) -> None:
     closed_evt = asyncio.Event()
 
     @session.on("close")
-    def _on_close(_ev: Any) -> None:
+    def _on_close(ev: Any) -> None:
+        log.info(
+            "Session closed for %s reason=%s error=%s",
+            call_id,
+            getattr(ev, "reason", None),
+            getattr(ev, "error", None),
+        )
         closed_evt.set()
 
     try:
         opening = resolve_opening_text(bp, state.language_name, variables)
+        state.has_opening = bool(opening)
         synth_task = asyncio.create_task(_synthesize_opening(session_kwargs["tts"], opening)) if opening else None
         room_opts_kwargs: dict[str, Any] = {
             "audio_input": room_io.AudioInputOptions(

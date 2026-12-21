@@ -118,11 +118,11 @@ async def iter_tts_clauses(
     active_lang_code_fn: Any,
     entity_words: set[str] | frozenset[str] = frozenset(),
     finished_fn: Any = lambda: False,
-    first_clause_chars: int = 28,
+    first_clause_chars: int = 18,
     subsequent_clause_chars: int = 75,
 ) -> AsyncIterable[str]:
     """Buffer streaming LLM tokens into natural clause chunks before TTS & off-language filtering."""
-    first_limit = max(15, min(int(first_clause_chars or 28), 100))
+    first_limit = max(10, min(int(first_clause_chars or 18), 100))
     pending = ""
     emitted = False
     saw_stripped = False

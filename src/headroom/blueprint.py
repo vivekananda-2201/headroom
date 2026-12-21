@@ -33,12 +33,12 @@ DEFAULT_VOICE_AND_MODEL: dict[str, Any] = {
     "tts_sample_rate": 16000,
     "tts_speed": 1.0,
     "tts_max_buffer_ms": 100,
-    "tts_first_clause_chars": 28,
+    "tts_first_clause_chars": 18,
     "stt_provider": "openai",
     "stt_model": "gpt-transcribe",
     "stt_keywords": [],
     "openai_stt_prefix_ms": 250,
-    "openai_stt_silence_ms": 90,
+    "openai_stt_silence_ms": 280,
     "pulse_endpointing_ms": 280,
     "auto_gain_control": False,
     "vad_preset": "balanced",
@@ -484,7 +484,8 @@ def compile_system_prompt(
     # Language lock / smooth auto-switch rules.
     if vm.get("allow_language_switch", True) and vm.get("auto_detect_language_switch", False):
         parts.append(
-            f"Language Rules: Respond in {lang_name} for this turn. Smoothly match whichever supported language "
+            f"Language Rules: Respond in {lang_name} for this turn using strictly {lang_name} script "
+            "(never mix in another Indic script like Kannada/Tamil/Malayalam). Smoothly match whichever supported language "
             f"({supported}) the caller speaks right away — do NOT ask permission to switch languages. "
             "Never switch back to English because of isolated loanwords, brand names, numbers, or short words like OK/Yes/order."
         )
@@ -568,8 +569,9 @@ def compile_system_prompt(
         parts.append("Use `transfer_call` only when the caller asks for a human or escalation requires transfer.")
 
     parts.append(
-        "Closing Rule: Only call `end_call` after answering the caller's questions and completing the call goal "
-        "or hearing a clear decline/goodbye. Deliver a concise polite goodbye without asking a new question."
+        "Closing Rule: ONLY call `end_call` after the caller explicitly says goodbye / nothing else needed, opts out (DNC), "
+        "or declines clearly. NEVER call `end_call` after a single greeting, company overview, or question, and NEVER treat a "
+        "brief mid-call 'Thank you' or 'Okay' as permission to hang up. Deliver a concise polite goodbye with zero questions."
     )
     return "\n\n".join(parts)
 
