@@ -313,10 +313,33 @@ class AiService:
         call_id = str(body.get("call_id") or "").strip() or None
 
         lines = []
+        has_caller_speech = False
         for turn in transcript:
+            speaker = str(turn.get("speaker") or "").strip().lower()
             who = turn.get("label") or turn.get("speaker") or "speaker"
-            txt = turn.get("text") or ""
+            txt = str(turn.get("text") or "").strip()
+            if not txt:
+                continue
+            if speaker in ("caller", "user", "customer") or (not speaker and str(who).lower() not in ("agent", "assistant", "ria", "bot")):
+                has_caller_speech = True
             lines.append(f"{who}: {txt}")
+
+        if not has_caller_speech:
+            return {
+                "outcome": "NO-RESPONSE",
+                "intent": "no_caller_response",
+                "summary": "Caller disconnected before responding.",
+                "extracted_data": {},
+                "usage": {
+                    "input_tokens": 0,
+                    "cached_tokens": 0,
+                    "output_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "model": "deterministic",
+                    "estimated_cost_inr": 0.0,
+                },
+            }
+
         transcript_text = "\n".join(lines) or "(empty transcript)"
 
         prompt = (
@@ -329,7 +352,14 @@ class AiService:
         assistant_msg, usage = await self._chat_completion(
             model=model,
             messages=[
-                {"role": "system", "content": "Return strictly valid JSON. Never fabricate facts absent from the transcript."},
+                {
+                    "role": "system",
+                    "content": (
+                        "Return strictly valid JSON. Report ONLY facts explicitly stated in the caller's turns. "
+                        "Never fabricate or infer outcomes such as already-paid, promise-to-pay, or disputes "
+                        "unless the caller explicitly said so in the transcript."
+                    ),
+                },
                 {"role": "user", "content": prompt},
             ],
             max_tokens=1200,

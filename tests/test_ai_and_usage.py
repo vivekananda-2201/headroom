@@ -95,4 +95,19 @@ async def test_studio_copilot_and_analyze_call_log_usage(tmp_path: Path) -> None
     assert summary["totals"]["llm_cached_tokens"] == 500
     assert summary["totals"]["llm_output_tokens"] == 170
     assert summary["totals"]["estimated_cost_inr"] > 0
+
+    # Zero-caller-turn guard: never call OpenAI or hallucinate outcomes on agent-only hangups.
+    calls_before = step["n"]
+    empty_caller = await ai.analyze_call(
+        app_id="marketing",
+        tenant_id="t1",
+        body={
+            "call_id": "hrc_hangup_1",
+            "transcript": [{"speaker": "agent", "label": "Assistant", "text": "Hello, am I speaking with"}],
+        },
+    )
+    assert step["n"] == calls_before
+    assert empty_caller["outcome"] == "NO-RESPONSE"
+    assert empty_caller["summary"] == "Caller disconnected before responding."
+    assert empty_caller["extracted_data"] == {}
     store.close()

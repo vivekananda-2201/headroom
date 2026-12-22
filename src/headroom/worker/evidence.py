@@ -64,6 +64,24 @@ def is_passive_invitation(text: str) -> bool:
     return bool(_PASSIVE_INVITATION_RE.search(str(text or "")))
 
 
+def strip_foreign_indic_words(text: str, active_lang_code: str) -> str:
+    """Drop tokens containing Indic script characters outside the active regional language."""
+    active_re = _SCRIPT_RANGES.get(active_lang_code)
+    if not active_re or not text:
+        return text
+    cleaned_tokens: list[str] = []
+    for tok in str(text).split():
+        has_foreign = False
+        for ch in tok:
+            cp = ord(ch)
+            if 0x0900 <= cp <= 0x0D7F and cp not in (0x0964, 0x0965) and not active_re.match(ch):
+                has_foreign = True
+                break
+        if not has_foreign:
+            cleaned_tokens.append(tok)
+    return " ".join(cleaned_tokens).strip()
+
+
 def speakable(text: str) -> str:
     """Strip markdown/control artifacts so TTS speaks clean prose."""
     out = str(text or "")
@@ -136,12 +154,13 @@ async def iter_tts_clauses(
         return out_str
 
     def _filter(piece: str) -> str:
-        cleaned = speakable(piece)
+        active_code = str(active_lang_code_fn())
+        cleaned = strip_foreign_indic_words(speakable(piece), active_code)
         if not cleaned:
             return ""
         if is_off_language_english(
             cleaned,
-            active_lang_code=str(active_lang_code_fn()),
+            active_lang_code=active_code,
             entity_words=entity_words,
             finished=bool(finished_fn()),
         ):

@@ -259,7 +259,7 @@ def _build_tts(vm: dict[str, Any]) -> Any:
 
 _VAD_PRESETS: dict[str, tuple[float, float]] = {
     "fast": (0.25, 0.70),
-    "balanced": (0.30, 0.90),
+    "balanced": (0.40, 1.00),
     "patient": (0.50, 1.80),
 }
 
@@ -269,8 +269,8 @@ def resolve_vad_timings(vm: dict[str, Any]) -> tuple[float, float]:
     preset = str(vm.get("vad_preset") or "").strip().lower()
     if preset in _VAD_PRESETS:
         return _VAD_PRESETS[preset]
-    min_sil = float(vm["vad_min_silence"]) if vm.get("vad_min_silence") is not None else 0.30
-    max_delay = float(vm["endpointing_max_delay"]) if vm.get("endpointing_max_delay") is not None else 0.90
+    min_sil = float(vm["vad_min_silence"]) if vm.get("vad_min_silence") is not None else 0.40
+    max_delay = float(vm["endpointing_max_delay"]) if vm.get("endpointing_max_delay") is not None else 1.00
     return max(0.25, min_sil), max(0.30, max_delay)
 
 
@@ -278,9 +278,9 @@ def build_turn_handling(vm: dict[str, Any]) -> dict[str, Any]:
     """Build LiveKit Agents v1.9+ turn_handling dict (replacing deprecated flat kwargs)."""
     preemptive_gen = bool(vm.get("preemptive_generation", True))
     _, max_delay = resolve_vad_timings(vm)
-    min_dur = float(vm["interrupt_min_seconds"]) if vm.get("interrupt_min_seconds") is not None else 0.70
+    min_dur = float(vm["interrupt_min_seconds"]) if vm.get("interrupt_min_seconds") is not None else 0.65
     false_timeout = float(vm["false_interruption_timeout"]) if vm.get("false_interruption_timeout") is not None else 1.50
-    min_ep = float(vm["endpointing_min_delay"]) if vm.get("endpointing_min_delay") is not None else 0.15
+    min_ep = float(vm["endpointing_min_delay"]) if vm.get("endpointing_min_delay") is not None else 0.20
     min_words = int(vm["interrupt_min_words"]) if vm.get("interrupt_min_words") is not None else 2
     return {
         "turn_detection": "vad",
@@ -292,7 +292,7 @@ def build_turn_handling(vm: dict[str, Any]) -> dict[str, Any]:
             "mode": "vad",
             "min_duration": min_dur,
             "min_words": min_words,
-            "resume_false_interruption": bool(vm.get("resume_false_interruption", False)),
+            "resume_false_interruption": bool(vm.get("resume_false_interruption", True)),
             "false_interruption_timeout": false_timeout,
         },
         "preemptive_generation": {
