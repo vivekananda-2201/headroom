@@ -910,3 +910,20 @@ def test_noise_filter_neural_and_fallback(monkeypatch: pytest.MonkeyPatch) -> No
     )
     monkeypatch.setitem(sys.modules, "livekit", SimpleNamespace())
     assert _make_noise_filter({"noise_cancellation": "neural"}) is None
+
+
+def test_has_explicit_farewell_matches_only_true_closings() -> None:
+    from headroom.worker.evidence import has_explicit_farewell
+
+    # True end-of-call farewells
+    assert has_explicit_farewell("ధన్యవాదాలు అండి, నమస్కారం.") is True
+    assert has_explicit_farewell("మీరే చెప్పినట్టు నోట్ చేస్తాను. ధన్యవాదాలు, నమస్కారం.") is True
+    assert has_explicit_farewell("Thank you for your time, have a great day!") is True
+    assert has_explicit_farewell("Thank you, goodbye.") is True
+    assert has_explicit_farewell("धन्यवाद जी, नमस्कार।") is True
+
+    # Must NOT match openings, questions, or mid-call thanks
+    assert has_explicit_farewell("నమస్కారం అండి, నేను Ria మాట్లాడుతున్నాను. Vicky గారితో మాట్లాడుతున్నానా అండి?") is False
+    assert has_explicit_farewell("ధన్యవాదాలు అండి, మీ మీద పది వేల రూపాయల పెండింగ్ ఉంది. అది ఎప్పుడు చెల్లించగలరు?") is False
+    assert has_explicit_farewell("Thank you, I will check that for you.") is False
+    assert has_explicit_farewell("Thank you! How else can I help you?") is False

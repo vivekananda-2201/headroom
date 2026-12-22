@@ -94,6 +94,40 @@ def has_closing_thanks(text: str) -> bool:
     return bool(_CLOSING_THANKS_RE.search(str(text or "")))
 
 
+_THANKS_TOKEN_RE = re.compile(
+    r"(?:\b(?:thank\s+you|thanks|thank\s+u)\b|ధన్యవాద|థాంక్స్|థాంక్యూ|धन्यवाद|शुक्रिया|ಧನ್ಯವಾದ|நன்றி|നന്ദി)",
+    re.IGNORECASE,
+)
+_FAREWELL_TOKEN_RE = re.compile(
+    r"(?:\b(?:goodbye|good\s+bye|bye|have\s+a\s+(?:good|great|nice)\s+day|talk\s+soon)\b|"
+    r"నమస్కార|మంచి\s*రోజు|ఉంటాను|ఉంటానండి|ఉంటానండీ|బై|"
+    r"नमस्कार|नमस्ते|दिन\s*शुभ|बाय|"
+    r"ನಮಸ್ಕಾರ|ಒಳ್ಳೆಯ\s*ದಿನ|ಬಾಯ್|"
+    r"வணக்கம்|நல்ல\s*நாள்|"
+    r"നമസ്കാരം|നല്ല\s*ദിവസം)",
+    re.IGNORECASE,
+)
+_EXPLICIT_GOODBYE_ONLY_RE = re.compile(
+    r"(?:\b(?:goodbye|good\s+bye|have\s+a\s+(?:good|great|nice)\s+day)\b|మంచి\s*రోజు|दिन\s*शुभ|ಒಳ್ಳೆಯ\s*ದಿನ|நல்ல\s*நாள்|നല്ല\s*ദിവസം)",
+    re.IGNORECASE,
+)
+
+
+def has_explicit_farewell(text: str) -> bool:
+    """Return True ONLY when an assistant turn clearly delivers an end-of-call farewell.
+
+    Requires either a dedicated farewell phrase (e.g. 'goodbye', 'have a great day')
+    OR both a thank-you token AND a greeting/farewell token (e.g. 'ధన్యవాదాలు, నమస్కారం'),
+    and never matches questions or passive help invitations.
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned or looks_like_question(cleaned) or is_passive_invitation(cleaned):
+        return False
+    if _EXPLICIT_GOODBYE_ONLY_RE.search(cleaned):
+        return True
+    return bool(_THANKS_TOKEN_RE.search(cleaned) and _FAREWELL_TOKEN_RE.search(cleaned))
+
+
 def fallback_goodbye_for_language(lang_code: str) -> str:
     return {
         "te": "మీ సమయానికి ధన్యవాదాలు అండి. మంచి రోజు అండి, నమస్కారం.",

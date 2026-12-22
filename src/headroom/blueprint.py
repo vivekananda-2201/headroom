@@ -672,9 +672,11 @@ def compile_system_prompt(
         parts.append("Use `transfer_call` only when the caller asks for a human or escalation requires transfer.")
 
     parts.append(
-        "Closing Rule: ONLY call `end_call` after the caller explicitly says goodbye / nothing else needed, opts out (DNC), "
-        "or declines clearly. NEVER call `end_call` after a single greeting, company overview, or question, and NEVER treat a "
-        "brief mid-call 'Thank you' or 'Okay' as permission to hang up. Deliver a concise polite goodbye with zero questions."
+        "Closing Rule: Call `end_call` in the same turn (or immediately after) delivering your closing thank-you and goodbye "
+        "once the caller explicitly says goodbye / nothing else needed, opts out (DNC), declines clearly, or completes a "
+        "confirmed closing (including a noted commitment or scheduled callback). NEVER call `end_call` after a single greeting, "
+        "company overview, or question, and NEVER treat a brief mid-call 'Thank you' or 'Okay' as permission to hang up. "
+        "Deliver a concise polite goodbye with zero questions."
     )
     return "\n\n".join(parts)
 

@@ -24,6 +24,7 @@ from headroom.worker.evidence import (
     clean_stt_text,
     fallback_goodbye_for_language,
     has_closing_thanks,
+    has_explicit_farewell,
     is_passive_invitation,
     iter_tts_clauses,
 )
@@ -1002,6 +1003,18 @@ async def handle_job(ctx: Any) -> None:
             if turn_ms is not None:
                 entry["ttft_ms"] = turn_ms
             turns_log.append(entry)
+            if (
+                not interrupted
+                and not state.closing
+                and not state.finished
+                and len(state.caller_turns) >= 1
+                and len(state.agent_turns) >= 2
+                and has_explicit_farewell(text)
+            ):
+                log.info("Auto-closing after explicit agent farewell on %s", call_id)
+                state.outcome = state.outcome or "COMPLETED"
+                state.finished = True
+                asyncio.create_task(_close_after_reply(1.8))
 
     @session.on("agent_false_interruption")
     def _on_false_interruption(ev: Any) -> None:
