@@ -137,3 +137,22 @@ def test_normalize_blueprint_handles_legacy_list_prompt_variables() -> None:
     prompt = compile_system_prompt(bp, {"customer_name": "Ravi"})
     assert "Hi Ravi" in prompt
     assert "Acme" in prompt
+
+
+def test_compile_system_prompt_injects_ist_calendar_anchor_for_relative_dates() -> None:
+    from datetime import datetime, timezone
+    from headroom.blueprint import format_calendar_anchor
+
+    fixed_utc = datetime(2026, 12, 22, 12, 16, tzinfo=timezone.utc)  # Tue 17:46 IST
+    anchor = format_calendar_anchor(now_utc=fixed_utc)
+    assert "Tuesday, 2026-12-22" in anchor
+    assert "05:46 PM" in anchor
+    assert "today=2026-12-22" in anchor
+    assert "month_end=2026-12-31" in anchor
+    assert "Wed 2026-12-23 (tomorrow)" in anchor
+    assert "Tue 2026-12-29 (+1 week)" in anchor
+
+    bp = normalize_blueprint({"identity": {"agent_name": "Ria", "spoken_company_name": "Acme"}})
+    prompt = compile_system_prompt(bp, {"customer_name": "Ravi"}, active_language="Telugu", now=fixed_utc)
+    assert "Tue 2026-12-29 (+1 week)" in prompt
+    assert "Relative Date Rule:" in prompt

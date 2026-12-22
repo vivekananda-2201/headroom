@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import os
 from typing import Any
 
 import httpx
 
-from .blueprint import normalize_blueprint, validate_blueprint
+from .blueprint import format_calendar_anchor, normalize_blueprint, validate_blueprint
 from .config import AiConfig, PricingConfig
 from .platform_store import PlatformStore
 from .usage import estimate_ai_cost_inr
@@ -340,9 +341,20 @@ class AiService:
                 },
             }
 
+        raw_ref = str(body.get("reference_date") or "").strip()
+        ref_now: datetime | None = None
+        if raw_ref:
+            try:
+                parsed_ref = datetime.fromisoformat(raw_ref.replace("Z", "+00:00"))
+                ref_now = parsed_ref if parsed_ref.tzinfo else parsed_ref.replace(tzinfo=timezone.utc)
+            except ValueError:
+                ref_now = None
+
         transcript_text = "\n".join(lines) or "(empty transcript)"
+        calendar_anchor = format_calendar_anchor(now_utc=ref_now)
 
         prompt = (
+            f"{calendar_anchor}\n\n"
             "Analyze this voice call transcript and return strictly valid JSON matching keys: "
             "outcome (string), intent (string), summary (string), extracted_data (object).\n"
             f"Schema guidance: {json.dumps(output_schema)}\n"

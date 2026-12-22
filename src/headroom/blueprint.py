@@ -7,6 +7,7 @@ in memory to schema_version=2) and native Blueprint v2 definitions.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any
 
@@ -448,12 +449,49 @@ def resolve_opening_text(
     return interpolate_template(template, merged_vars).strip()
 
 
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def format_calendar_anchor(now_utc: datetime | None = None, tz_name: str = "Asia/Kolkata") -> str:
+    """Return a concise IST date + 14-day lookup table so LLMs resolve relative dates cleanly."""
+    if now_utc is None:
+        ref = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        ref = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        ref = now_utc
+    now_local = ref.astimezone(_IST)
+    today = now_local.date()
+    end_of_month = (today.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+    upcoming: list[str] = []
+    for offset in range(1, 15):
+        d = today + timedelta(days=offset)
+        tag = (
+            "tomorrow"
+            if offset == 1
+            else ("day after tomorrow" if offset == 2 else ("+1 week" if offset == 7 else f"+{offset}d"))
+        )
+        upcoming.append(f"{d.strftime('%a')} {d.isoformat()} ({tag})")
+    return (
+        f"Current Date & Time ({tz_name}): {today.strftime('%A')}, {today.isoformat()}, {now_local.strftime('%I:%M %p')}.\n"
+        f"Calendar Reference: today={today.isoformat()}, month_end={end_of_month.isoformat()}, "
+        + ", ".join(upcoming)
+        + ".\n"
+        "Relative Date Rule: Whenever the caller gives a relative date or timeframe "
+        "(e.g., today, tomorrow, day after tomorrow, in N days, one week, next week, next Monday, end of month), "
+        "immediately resolve it to the matching YYYY-MM-DD from the Calendar Reference above — "
+        "do NOT repeatedly ask for an exact calendar date. For 'one week' / 'next week' without a named weekday, "
+        "use the +1 week date; confirm that resolved date once cleanly and proceed."
+    )
+
+
 def compile_system_prompt(
     blueprint: dict[str, Any],
     variables: dict[str, Any] | None = None,
     caller_history: str = "",
     *,
     active_language: str | None = None,
+    now: datetime | None = None,
 ) -> str:
     """Compile Blueprint v2 into a deterministic, language-locked system prompt."""
     ident = blueprint.get("identity") or {}
@@ -511,6 +549,7 @@ def compile_system_prompt(
         "and never mention or apologize for missing fields. Never claim an enquiry, order, "
         "complaint, callback, or payment promise has been recorded until its corresponding tool confirms success."
     )
+    parts.append(format_calendar_anchor(now_utc=now))
 
     history = (caller_history or blueprint.get("caller_history_prompt") or "").strip()
     if history:
