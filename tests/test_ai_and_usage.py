@@ -27,11 +27,13 @@ async def test_studio_copilot_and_analyze_call_log_usage(tmp_path: Path) -> None
 
     step = {"n": 0}
     seen_analyzer_prompts: list[str] = []
+    seen_analyzer_system: list[str] = []
 
     def _mock_openai(req: httpx.Request) -> httpx.Response:
         step["n"] += 1
         if step["n"] >= 3:
             body_json = json.loads(req.content.decode("utf-8"))
+            seen_analyzer_system.append(body_json["messages"][0]["content"])
             seen_analyzer_prompts.append(body_json["messages"][-1]["content"])
         if step["n"] == 1:
             return httpx.Response(
@@ -103,6 +105,7 @@ async def test_studio_copilot_and_analyze_call_log_usage(tmp_path: Path) -> None
     )
     assert ana_retry["outcome"] == "QUALIFIED"
     assert any("Tue 2026-12-29 (+1 week)" in p for p in seen_analyzer_prompts)
+    assert any("promised_date to null" in s and "PROMISE-TO-PAY" in s for s in seen_analyzer_system)
 
     summary = summarize_usage_rows(pstore.usage_summary(app_id="marketing", tenant_id="t1"))
     assert summary["totals"]["llm_input_tokens"] == 1700

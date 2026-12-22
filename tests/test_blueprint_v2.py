@@ -180,14 +180,20 @@ def test_golden_voice_defaults_schema_and_anti_monologue_prompt() -> None:
     assert vm["tts_sample_rate"] == 24000
     assert vm["tts_max_buffer_ms"] == 3000
     assert vm["tts_use_continuations"] is True
-    assert vm["vad_threshold"] == 0.60
-    assert vm["vad_min_speech"] == 0.18
-    assert vm["vad_min_silence"] == 0.25
+    assert vm["vad_preset"] == "noisy_india"
+    assert vm["noise_cancellation"] == "neural"
+    assert vm["neural_noise_strength"] == 0.65
+    assert vm["vad_threshold"] == 0.76
+    assert vm["vad_deactivation_threshold"] == 0.56
+    assert vm["vad_prefix_padding_s"] == 0.30
+    assert vm["vad_min_speech"] == 0.25
+    assert vm["vad_min_silence"] == 0.30
     assert vm["endpointing_min_delay"] == 0.05
-    assert vm["endpointing_max_delay"] == 0.60
-    assert vm["interrupt_min_seconds"] == 0.35
-    assert vm["interrupt_min_words"] == 0
-    assert vm["resume_false_interruption"] is False
+    assert vm["endpointing_max_delay"] == 0.70
+    assert vm["interrupt_min_seconds"] == 0.50
+    assert vm["interrupt_min_words"] == 2
+    assert vm["resume_false_interruption"] is True
+    assert vm["false_interruption_timeout"] == 1.0
     assert vm["allow_interrupt_opening"] is True
 
     prompt = compile_system_prompt(bp, {"customer_name": "Ravi"}, active_language="Telugu")

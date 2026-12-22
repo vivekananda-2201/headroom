@@ -322,6 +322,7 @@ _VAD_PRESETS: dict[str, tuple[float, float]] = {
     "fast": (0.25, 0.70),
     "balanced": (0.30, 0.75),
     "patient": (0.50, 1.80),
+    "noisy_india": (0.30, 0.70),
 }
 
 
@@ -330,19 +331,51 @@ def resolve_vad_timings(vm: dict[str, Any]) -> tuple[float, float]:
     preset = str(vm.get("vad_preset") or "").strip().lower()
     if preset in _VAD_PRESETS:
         return _VAD_PRESETS[preset]
-    min_sil = float(vm["vad_min_silence"]) if vm.get("vad_min_silence") is not None else 0.25
-    max_delay = float(vm["endpointing_max_delay"]) if vm.get("endpointing_max_delay") is not None else 0.60
+    min_sil = float(vm["vad_min_silence"]) if vm.get("vad_min_silence") is not None else 0.30
+    max_delay = float(vm["endpointing_max_delay"]) if vm.get("endpointing_max_delay") is not None else 0.70
     return max(0.25, min_sil), max(0.30, max_delay)
+
+
+def resolve_vad_options(vm: dict[str, Any]) -> dict[str, float]:
+    """Resolve calibrated Silero VAD parameters with hysteresis and prefix padding."""
+    preset = str(vm.get("vad_preset") or "").strip().lower()
+    min_sil, _ = resolve_vad_timings(vm)
+    if preset == "noisy_india":
+        min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.25
+        threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.76
+        deact = (
+            float(vm["vad_deactivation_threshold"])
+            if vm.get("vad_deactivation_threshold") is not None
+            else max(threshold - 0.20, 0.35)
+        )
+        prefix = float(vm["vad_prefix_padding_s"]) if vm.get("vad_prefix_padding_s") is not None else 0.30
+    else:
+        min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.25
+        threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.76
+        deact = (
+            float(vm["vad_deactivation_threshold"])
+            if vm.get("vad_deactivation_threshold") is not None
+            else max(threshold - 0.20, 0.35)
+        )
+        prefix = float(vm["vad_prefix_padding_s"]) if vm.get("vad_prefix_padding_s") is not None else 0.30
+    deact = min(deact, max(0.05, threshold - 0.05))
+    return {
+        "min_silence_duration": round(max(0.25, min_sil), 3),
+        "min_speech_duration": round(max(0.12, min_speech), 3),
+        "activation_threshold": round(max(0.30, min(0.95, threshold)), 3),
+        "deactivation_threshold": round(max(0.20, min(0.85, deact)), 3),
+        "prefix_padding_duration": round(max(0.10, min(0.80, prefix)), 3),
+    }
 
 
 def build_turn_handling(vm: dict[str, Any]) -> dict[str, Any]:
     """Build LiveKit Agents v1.9+ turn_handling dict (replacing deprecated flat kwargs)."""
     preemptive_gen = bool(vm.get("preemptive_generation", True))
     _, max_delay = resolve_vad_timings(vm)
-    min_dur = float(vm["interrupt_min_seconds"]) if vm.get("interrupt_min_seconds") is not None else 0.35
-    false_timeout = float(vm["false_interruption_timeout"]) if vm.get("false_interruption_timeout") is not None else 0.85
+    min_dur = float(vm["interrupt_min_seconds"]) if vm.get("interrupt_min_seconds") is not None else 0.50
+    false_timeout = float(vm["false_interruption_timeout"]) if vm.get("false_interruption_timeout") is not None else 1.0
     min_ep = float(vm["endpointing_min_delay"]) if vm.get("endpointing_min_delay") is not None else 0.05
-    min_words = int(vm["interrupt_min_words"]) if vm.get("interrupt_min_words") is not None else 0
+    min_words = int(vm["interrupt_min_words"]) if vm.get("interrupt_min_words") is not None else 2
     return {
         "turn_detection": "vad",
         "endpointing": {
@@ -353,7 +386,7 @@ def build_turn_handling(vm: dict[str, Any]) -> dict[str, Any]:
             "mode": "vad",
             "min_duration": min_dur,
             "min_words": min_words,
-            "resume_false_interruption": bool(vm.get("resume_false_interruption", False)),
+            "resume_false_interruption": bool(vm.get("resume_false_interruption", True)),
             "false_interruption_timeout": false_timeout,
         },
         "preemptive_generation": {
@@ -452,9 +485,21 @@ def _make_played_output(matcher: PlayedTranscriptMatcher) -> Any | None:
 
 
 def _make_noise_filter(vm: dict[str, Any]) -> Any | None:
-    mode = str(vm.get("noise_cancellation") if vm.get("noise_cancellation") is not None else "webrtc").strip().lower()
+    mode = str(vm.get("noise_cancellation") if vm.get("noise_cancellation") is not None else "neural").strip().lower()
     if mode in ("", "off", "none", "false", "0"):
         return None
+
+    if mode in ("neural", "hush"):
+        try:
+            from livekit.plugins import hush
+
+            raw_strength = vm.get("neural_noise_strength")
+            strength = max(0.0, min(1.0, float(raw_strength if raw_strength is not None else 0.65)))
+            return hush.noise_suppression(strength=strength, atten_lim_db=100.0)
+        except Exception as exc:
+            log.warning("Neural noise suppression (hush) unavailable (%s); falling back to WebRTC DSP", exc)
+            mode = "webrtc"
+
     if mode != "webrtc":
         return None
     try:
@@ -465,6 +510,7 @@ def _make_noise_filter(vm: dict[str, Any]) -> Any | None:
     class _WebRTCNoiseSuppression(rtc.FrameProcessor[rtc.AudioFrame]):
         def __init__(self) -> None:
             self._enabled = True
+            self._warned_frame = False
             self._processor: Any = rtc.AudioProcessingModule(noise_suppression=True, high_pass_filter=True)
 
         @property
@@ -476,12 +522,20 @@ def _make_noise_filter(vm: dict[str, Any]) -> Any | None:
             self._enabled = value
 
         def _process(self, frame: rtc.AudioFrame) -> rtc.AudioFrame:
-            if self._processor is not None and frame.samples_per_channel * 100 == frame.sample_rate:
-                try:
-                    self._processor.process_stream(frame)
-                except RuntimeError:
-                    log.warning("WebRTC noise suppression failed; falling back to unfiltered audio")
-                    self._close()
+            if self._processor is not None:
+                if frame.samples_per_channel * 100 == frame.sample_rate:
+                    try:
+                        self._processor.process_stream(frame)
+                    except RuntimeError:
+                        log.warning("WebRTC noise suppression failed; falling back to unfiltered audio")
+                        self._close()
+                elif not self._warned_frame:
+                    self._warned_frame = True
+                    log.warning(
+                        "WebRTC noise suppression skipped non-10ms frame (samples=%s, sample_rate=%s)",
+                        frame.samples_per_channel,
+                        frame.sample_rate,
+                    )
             return frame
 
         def _close(self) -> None:
@@ -563,14 +617,9 @@ async def wait_and_close_session(
 def _build_vad(vm: dict[str, Any]) -> Any:
     from livekit.plugins import silero
 
-    # livekit-agents TurnDetector enforces min_silence_duration >= 0.25s.
-    min_silence, _ = resolve_vad_timings(vm)
-    min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.18
-    threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.60
+    vad_opts = resolve_vad_options(vm)
     return silero.VAD.load(
-        min_speech_duration=min_speech,
-        min_silence_duration=min_silence,
-        activation_threshold=threshold,
+        **vad_opts,
         force_cpu=True,
     )
 
@@ -850,15 +899,16 @@ async def handle_job(ctx: Any) -> None:
     # Reuse prewarmed Silero VAD when available to avoid cold ONNX load per call.
     proc_userdata = getattr(getattr(ctx, "proc", None), "userdata", None)
     vad = proc_userdata.get("vad") if isinstance(proc_userdata, dict) else None
-    min_silence, _ = resolve_vad_timings(vm)
-    min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.18
-    threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.60
+    vad_opts = resolve_vad_options(vm)
     if vad is not None and hasattr(vad, "update_options"):
-        vad.update_options(
-            min_silence_duration=min_silence,
-            min_speech_duration=min_speech,
-            activation_threshold=threshold,
-        )
+        try:
+            vad.update_options(**vad_opts)
+        except TypeError:
+            vad.update_options(
+                min_silence_duration=vad_opts["min_silence_duration"],
+                min_speech_duration=vad_opts["min_speech_duration"],
+                activation_threshold=vad_opts["activation_threshold"],
+            )
     else:
         vad = _build_vad(vm)
 

@@ -23,9 +23,17 @@ def prewarm(proc: object) -> None:
             userdata["vad"] = silero.VAD.load(
                 min_silence_duration=0.30,
                 min_speech_duration=0.25,
-                activation_threshold=0.80,
+                activation_threshold=0.76,
+                deactivation_threshold=0.56,
+                prefix_padding_duration=0.30,
                 force_cpu=True,
             )
+        try:
+            from livekit.plugins.hush._hush_model import _get_shared_model
+
+            _get_shared_model()
+        except Exception:
+            log.debug("Hush neural denoiser prewarm skipped")
     except Exception:
         log.warning("Worker prewarm partially skipped", exc_info=True)
 

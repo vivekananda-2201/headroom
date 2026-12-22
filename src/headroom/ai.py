@@ -369,7 +369,11 @@ class AiService:
                     "content": (
                         "Return strictly valid JSON. Report ONLY facts explicitly stated in the caller's turns. "
                         "Never fabricate or infer outcomes such as already-paid, promise-to-pay, or disputes "
-                        "unless the caller explicitly said so in the transcript."
+                        "unless the caller explicitly said so in the transcript. "
+                        "If PROMISE-TO-PAY is in the schema and the caller explicitly agreed or said they will pay "
+                        "(e.g., 'I will pay', 'I'll pay', 'కడతాను', 'పంపిస్తాను', 'పేమెంట్ చేస్తాను', 'दे दूँगा', 'भर दूँगा') "
+                        "even without giving a specific date or before disconnecting, classify outcome as PROMISE-TO-PAY "
+                        "and set promised_date to null — never fabricate a date."
                     ),
                 },
                 {"role": "user", "content": prompt},

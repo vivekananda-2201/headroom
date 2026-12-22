@@ -500,7 +500,10 @@ async def test_indic_switch_regex_auto_detect_and_guard_rules(monkeypatch: pytes
 
     th = build_turn_handling({})
     assert th["endpointing"]["min_delay"] == 0.05
-    assert th["interruption"]["false_interruption_timeout"] == 0.85
+    assert th["interruption"]["min_words"] == 2
+    assert th["interruption"]["min_duration"] == 0.50
+    assert th["interruption"]["resume_false_interruption"] is True
+    assert th["interruption"]["false_interruption_timeout"] == 1.0
     assert extract_turn_latency_ms({"e2e_latency": 0.642}) == 642.0
     assert extract_turn_latency_ms({"llm_node_ttft": 0.31, "tts_node_ttfb": 0.19}) == 500.0
 
@@ -660,12 +663,24 @@ def test_stt_active_scoping_regional_switch_guard_and_barge_in_presets() -> None
     }
     assert th["endpointing"]["max_delay"] == 0.75
 
-    # Golden lab defaults when fields are omitted.
+    # Noisy-India defaults when fields are omitted.
     th_def = build_turn_handling({})
-    assert th_def["interruption"]["min_words"] == 0
-    assert th_def["interruption"]["min_duration"] == 0.35
-    assert th_def["interruption"]["resume_false_interruption"] is False
-    assert th_def["endpointing"] == {"min_delay": 0.05, "max_delay": 0.60}
+    assert th_def["interruption"]["min_words"] == 2
+    assert th_def["interruption"]["min_duration"] == 0.50
+    assert th_def["interruption"]["resume_false_interruption"] is True
+    assert th_def["interruption"]["false_interruption_timeout"] == 1.0
+    assert th_def["endpointing"] == {"min_delay": 0.05, "max_delay": 0.70}
+
+    from headroom.worker.session import resolve_vad_options
+
+    vad_opts = resolve_vad_options({"vad_preset": "noisy_india"})
+    assert vad_opts == {
+        "min_silence_duration": 0.30,
+        "min_speech_duration": 0.25,
+        "activation_threshold": 0.76,
+        "deactivation_threshold": 0.56,
+        "prefix_padding_duration": 0.30,
+    }
 
     # Schema bounds catch invalid barge-in overrides cleanly.
     bad_bp = normalize_blueprint({"voice_and_model": {"vad_threshold": 1.5, "interrupt_min_seconds": 0.05}})
@@ -861,3 +876,37 @@ def test_build_llm_stt_tts_golden_config_and_openai_fallback(monkeypatch) -> Non
     captured.clear()
     _build_stt({"stt_provider": "smallest", "stt_model": "gpt-transcribe"}, company_name="Acme", agent_name="Priya")
     assert captured["smallest_stt"]["model"] == "pulse"
+
+
+def test_noise_filter_neural_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.worker.session import _make_noise_filter
+
+    assert _make_noise_filter({"noise_cancellation": "off"}) is None
+
+    # Mock hush available: returns hush.noise_suppression(strength=0.65, atten_lim_db=100.0).
+    hush_calls: list[dict] = []
+
+    def _fake_ns(*, strength: float, atten_lim_db: float):
+        hush_calls.append({"strength": strength, "atten_lim_db": atten_lim_db})
+        return {"plugin": "hush", "strength": strength}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "livekit.plugins",
+        SimpleNamespace(hush=SimpleNamespace(noise_suppression=_fake_ns)),
+    )
+    out = _make_noise_filter({"noise_cancellation": "neural", "neural_noise_strength": 0.65})
+    assert out == {"plugin": "hush", "strength": 0.65}
+    assert hush_calls == [{"strength": 0.65, "atten_lim_db": 100.0}]
+
+    # Fallback when hush raises / is unavailable and livekit.rtc is absent -> returns None cleanly.
+    def _boom_ns(**_kw):
+        raise ImportError("hush missing")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "livekit.plugins",
+        SimpleNamespace(hush=SimpleNamespace(noise_suppression=_boom_ns)),
+    )
+    monkeypatch.setitem(sys.modules, "livekit", SimpleNamespace())
+    assert _make_noise_filter({"noise_cancellation": "neural"}) is None
