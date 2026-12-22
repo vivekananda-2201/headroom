@@ -507,7 +507,8 @@ def compile_system_prompt(
 
     parts.append(
         "Voice Style: Speak naturally in 1 to 3 short sentences. Ask strictly one question at a time. "
-        "Never fabricate stock, prices, discounts, invoice numbers, due dates, or registrations. Never claim an enquiry, order, "
+        "Never fabricate details, figures, dates, or registrations not present in your instructions, tools, or Call Data, "
+        "and never mention or apologize for missing fields. Never claim an enquiry, order, "
         "complaint, callback, or payment promise has been recorded until its corresponding tool confirms success."
     )
 
@@ -550,7 +551,11 @@ def compile_system_prompt(
     }
     if visible_vars:
         var_lines = [f"- {k}: {v}" for k, v in visible_vars.items()]
-        parts.append("Call Data:\n" + "\n".join(var_lines))
+        parts.append(
+            "Call Data (speak naturally using ONLY the facts listed below; "
+            "never mention, ask about, or say you lack details for any field not listed here):\n"
+            + "\n".join(var_lines)
+        )
 
     outcomes = out.get("outcomes") or []
     if outcomes:

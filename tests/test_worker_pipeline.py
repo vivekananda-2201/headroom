@@ -698,11 +698,15 @@ def test_short_yes_cues_hello_exclusion_and_single_turn_verify_prompt() -> None:
         assert maybe_auto_verify_short_yes(st, blocked) is False, f"expected block for {blocked!r}"
         assert st.verified is False
 
-    # Verification prompt emits same-turn verify_caller rule only when verification.enabled=True.
+    # Verification prompt emits same-turn verify_caller rule only when verification.enabled=True,
+    # and Call Data instructs the model to use ONLY provided fields without mentioning missing ones.
     bp_on = normalize_blueprint({"verification": {"enabled": True, "rule": "Confirm contact."}})
-    p_on = compile_system_prompt(bp_on, {"customer_name": "Test Shop"})
+    p_on = compile_system_prompt(bp_on, {"customer_name": "Test Shop", "amount": 5000, "_internal_flag": True})
     assert "SAME turn" in p_on and "never emit a silent tool-only turn" in p_on
-    assert "due date" in p_on.lower()
+    assert "never mention or apologize for missing fields" in p_on.lower()
+    assert "only the facts listed below" in p_on.lower()
+    assert "_internal_flag" not in p_on
+    assert "invoice_number" not in p_on and "due_date" not in p_on
 
     bp_off = normalize_blueprint({"verification": {"enabled": False}})
     p_off = compile_system_prompt(bp_off, {"customer_name": "Test Caller"})
