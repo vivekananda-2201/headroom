@@ -677,3 +677,33 @@ def test_stt_active_scoping_regional_switch_guard_and_barge_in_presets() -> None
         }
     })
     assert validate_blueprint(good_bp) == []
+
+
+def test_short_yes_cues_hello_exclusion_and_single_turn_verify_prompt() -> None:
+    from headroom.blueprint import compile_system_prompt, normalize_blueprint
+
+    def _fresh_state() -> CallRuntimeState:
+        return CallRuntimeState(
+            call_id="hrc_ver", direction="outbound", language_code="te", language_name="Telugu",
+            verification_enabled=True, verification_skip_on_short_yes=True,
+        )
+
+    for cue in ("అవును", "చెప్పండి", "ఆ బోలియే.", "హా", "yes", "go ahead", "boliye"):
+        st = _fresh_state()
+        assert maybe_auto_verify_short_yes(st, cue) is True, f"expected verify for {cue!r}"
+        assert st.verified is True and "verify_caller" in st.succeeded_tools
+
+    for blocked in ("హలో.", "Hello", "హాయ్", "కాదు", "రాంగ్ నంబర్", "బిజీ", "no", "wrong number"):
+        st = _fresh_state()
+        assert maybe_auto_verify_short_yes(st, blocked) is False, f"expected block for {blocked!r}"
+        assert st.verified is False
+
+    # Verification prompt emits same-turn verify_caller rule only when verification.enabled=True.
+    bp_on = normalize_blueprint({"verification": {"enabled": True, "rule": "Confirm contact."}})
+    p_on = compile_system_prompt(bp_on, {"customer_name": "Test Shop"})
+    assert "SAME turn" in p_on and "never emit a silent tool-only turn" in p_on
+    assert "due date" in p_on.lower()
+
+    bp_off = normalize_blueprint({"verification": {"enabled": False}})
+    p_off = compile_system_prompt(bp_off, {"customer_name": "Test Caller"})
+    assert "verify_caller(confirmed=true)" not in p_off

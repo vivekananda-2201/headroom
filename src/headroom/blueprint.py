@@ -507,7 +507,7 @@ def compile_system_prompt(
 
     parts.append(
         "Voice Style: Speak naturally in 1 to 3 short sentences. Ask strictly one question at a time. "
-        "Never fabricate stock, prices, discounts, dates, or registrations. Never claim an enquiry, order, "
+        "Never fabricate stock, prices, discounts, invoice numbers, due dates, or registrations. Never claim an enquiry, order, "
         "complaint, callback, or payment promise has been recorded until its corresponding tool confirms success."
     )
 
@@ -517,7 +517,12 @@ def compile_system_prompt(
 
     if ver.get("enabled"):
         rule = interpolate_template(str(ver.get("rule") or "Confirm caller identity before sharing account details."), merged_vars)
-        parts.append(f"Caller Verification (required before disclosing sensitive details): {rule}")
+        parts.append(
+            f"Caller Verification (required before disclosing sensitive details): {rule} "
+            "When the caller confirms identity (or says yes / go ahead), invoke `verify_caller(confirmed=true)` "
+            "AND speak the brief acknowledgement + next question in the SAME turn — never emit a silent tool-only turn. "
+            "Never restart the opening greeting after the caller already answered; if they only say 'hello', ask briefly once to confirm identity."
+        )
 
     enabled_stages = [s for s in (orch.get("stages") or []) if s.get("enabled", True)]
     if enabled_stages:

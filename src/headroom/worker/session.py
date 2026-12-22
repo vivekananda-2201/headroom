@@ -39,20 +39,22 @@ log = logging.getLogger("headroom.worker.session")
 _SHORT_YES_WORDS: frozenset[str] = frozenset(
     {
         "yes", "yeah", "yep", "speaking", "ok", "okay", "sure", "haan", "han", "ji",
-        "హా", "ఆఁ", "అవును", "అవునండి", "అవునండీ", "జీ", "సరే", "ఓకే", "నేనే",
-        "हाँ", "हां", "हा", "हाँजी",
-        "ಹೌದು", "ಸರಿ", "ಆಗಲಿ", "ನಾನೇ", "ಹೌದ್ರಿ", "ಹೌದುರೀ", "ಹಾ",
-        "ஆம்", "ஆமா", "சரி",
-        "അതെ", "ശരി",
+        "boliye", "cheppandi", "avunu", "bataiye",
+        "హా", "ఆఁ", "ఆ", "హాఁ", "హో", "అవును", "అవునండి", "అవునండీ", "అవునుండి", "జీ", "సరే", "ఓకే", "నేనే",
+        "చెప్పండి", "బోలియే", "బొలియే",
+        "हाँ", "हां", "हा", "हाँजी", "जी", "बोलिए", "बताइए", "बोलो",
+        "ಹೌದು", "ಸರಿ", "ಆಗಲಿ", "ನಾನೇ", "ಹೌದ್ರಿ", "ಹೌದುರೀ", "ಹಾ", "ಹೇಳಿ",
+        "ஆம்", "ஆமா", "சரி", "சொல்லுங்க",
+        "അതെ", "ശരി", "പറയൂ",
     }
 )
 _AFFIRMATIVE_TURN_RE = re.compile(
-    r"(?:అవును|అవునండి|అవునండీ|నేనే|మాట్లాడుతున్నా|చెప్పండి|"
-    r"हाँ|हां|जी|मैं\s+बोल|"
+    r"(?:అవును|అవునండి|అవునండీ|నేనే|మాట్లాడుతున్నా|చెప్పండి|ఆ\s+బోలియే|బోలియే|బొలియే|"
+    r"हाँ|हां|जी|मैं\s+बोल|बोलिए|आ\s+बोलिए|बताइए|"
     r"ಹೌದು|ನಾನೇ|ಹೇಳಿ|"
     r"ஆம்|ஆமா|சொல்லுங்க|"
     r"അതെ|പറയൂ|"
-    r"\byes\b|\bspeaking\b|\bthis\s+is\b)",
+    r"\byes\b|\bspeaking\b|\bthis\s+is\b|\bgo\s+ahead\b|\btell\s+me\b|\bboliye\b|\bcheppandi\b)",
     re.I,
 )
 _NEGATIVE_ID_RE = re.compile(
@@ -680,14 +682,16 @@ async def handle_job(ctx: Any) -> None:
 
         async def on_user_turn_completed(self, turn_ctx: Any, new_message: Any) -> None:
             # Reset spoken tracker for the new turn, and perform same-turn language switching
-            # synchronously before LLM generation starts (zero race with preemptive_generation).
+            # and short-yes auto-verification synchronously before LLM generation starts.
             state.last_turn_spoke = False
-            if not (state.auto_detect_language_switch and state.allow_language_switch):
-                return
             raw_txt = getattr(new_message, "text_content", "") or ""
             if callable(raw_txt):
                 raw_txt = raw_txt()
             text = clean_stt_text(str(raw_txt or ""))
+            if text:
+                maybe_auto_verify_short_yes(state, text)
+            if not (state.auto_detect_language_switch and state.allow_language_switch):
+                return
             if not text:
                 return
             detected = detect_spoken_language(
@@ -827,6 +831,21 @@ async def handle_job(ctx: Any) -> None:
             state.agent_turns.append(text)
             item_metrics = getattr(item, "metrics", None)
             turn_ms = extract_turn_latency_ms(item_metrics)
+            if isinstance(item_metrics, dict):
+                hop_ms = {
+                    k: round(float(item_metrics[k]) * 1000.0, 1)
+                    for k in (
+                        "transcription_delay",
+                        "end_of_turn_delay",
+                        "llm_node_ttft",
+                        "tts_node_ttfb",
+                        "playback_latency",
+                        "e2e_latency",
+                    )
+                    if isinstance(item_metrics.get(k), (int, float)) and item_metrics[k] > 0
+                }
+                if hop_ms:
+                    log.info("Turn latency %s lang=%s hops_ms=%s", call_id, state.language_code, hop_ms)
             entry: dict[str, Any] = {
                 "speaker": "agent",
                 "label": agent_label,
