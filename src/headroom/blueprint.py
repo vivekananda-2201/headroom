@@ -141,7 +141,7 @@ _BLUEPRINT_SCHEMA: dict[str, Any] = {
                 "tts_max_buffer_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
                 "tts_use_continuations": {"type": "boolean"},
                 "tts_first_clause_chars": {"type": "integer", "minimum": 15, "maximum": 120},
-                "stt_provider": {"type": "string", "enum": ["openai", "smallest", "smallestai"]},
+                "stt_provider": {"type": "string", "enum": ["openai", "smallest", "smallestai", "pulse"]},
                 "stt_model": {"type": "string"},
                 "pulse_language": {"type": "string", "minLength": 1},
                 "pulse_endpointing_ms": {"type": "integer", "minimum": 100, "maximum": 1000},
@@ -285,6 +285,21 @@ def normalize_blueprint(
     for key, val in vm_src.items():
         if val is not None:
             vm[key] = val
+    # Reconcile (stt_provider, stt_model) so partial/legacy snapshots never mix e.g. openai + pulse.
+    has_prov = vm_src.get("stt_provider") not in (None, "")
+    has_model = vm_src.get("stt_model") not in (None, "")
+    prov = str(vm.get("stt_provider") or "").strip().lower()
+    model = str(vm.get("stt_model") or "").strip()
+    if prov == "pulse":
+        prov = "smallest"
+        vm["stt_provider"] = "smallest"
+    if has_prov and not has_model:
+        vm["stt_model"] = "gpt-transcribe" if prov == "openai" else "pulse"
+    elif has_model and not has_prov:
+        if model.lower() == "pulse":
+            vm["stt_provider"] = "smallest"
+        elif model.lower().startswith("gpt-"):
+            vm["stt_provider"] = "openai"
     if not isinstance(vm.get("supported_languages"), list) or not vm["supported_languages"]:
         vm["supported_languages"] = [str(vm.get("default_language") or "English"), "English"]
     if not isinstance(vm.get("stt_keywords"), list):
@@ -407,6 +422,14 @@ def validate_blueprint(blueprint: dict[str, Any]) -> list[str]:
             errors.append(f"{path}: {err.message}")
     except ValidationError as exc:
         errors.append(str(exc))
+    vm = blueprint.get("voice_and_model") if isinstance(blueprint, dict) else None
+    if isinstance(vm, dict):
+        prov = str(vm.get("stt_provider") or "").strip().lower()
+        model = str(vm.get("stt_model") or "").strip().lower()
+        if prov == "openai" and model == "pulse":
+            errors.append("voice_and_model.stt_model: 'pulse' is incompatible with stt_provider='openai'")
+        if prov in ("smallest", "smallestai", "pulse") and model.startswith("gpt-"):
+            errors.append(f"voice_and_model.stt_model: {model!r} is incompatible with stt_provider={prov!r}")
     return errors
 
 

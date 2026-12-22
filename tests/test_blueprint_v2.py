@@ -193,3 +193,34 @@ def test_golden_voice_defaults_schema_and_anti_monologue_prompt() -> None:
     prompt = compile_system_prompt(bp, {"customer_name": "Ravi"}, active_language="Telugu")
     assert "Output ONLY the exact words to speak aloud" in prompt
     assert "Gujarati/Marathi/Kannada" in prompt
+
+
+def test_normalize_and_validate_stt_provider_model_pairing() -> None:
+    # Legacy snapshot shape: stt_provider="openai" with stt_model omitted.
+    bp_legacy_oa = normalize_blueprint({"voice_and_model": {"stt_provider": "openai"}})
+    assert bp_legacy_oa["voice_and_model"]["stt_provider"] == "openai"
+    assert bp_legacy_oa["voice_and_model"]["stt_model"] == "gpt-transcribe"
+    assert validate_blueprint(bp_legacy_oa) == []
+
+    # Legacy alias stt_provider="pulse" normalizes cleanly to "smallest" + "pulse".
+    bp_alias = normalize_blueprint({"voice_and_model": {"stt_provider": "pulse"}})
+    assert bp_alias["voice_and_model"]["stt_provider"] == "smallest"
+    assert bp_alias["voice_and_model"]["stt_model"] == "pulse"
+    assert validate_blueprint(bp_alias) == []
+
+    # Model-only inputs infer the matching provider.
+    bp_m_oa = normalize_blueprint({"voice_and_model": {"stt_model": "gpt-4o-transcribe"}})
+    assert bp_m_oa["voice_and_model"]["stt_provider"] == "openai"
+    assert bp_m_oa["voice_and_model"]["stt_model"] == "gpt-4o-transcribe"
+    assert validate_blueprint(bp_m_oa) == []
+
+    bp_m_pulse = normalize_blueprint({"voice_and_model": {"stt_model": "pulse"}})
+    assert bp_m_pulse["voice_and_model"]["stt_provider"] == "smallest"
+    assert bp_m_pulse["voice_and_model"]["stt_model"] == "pulse"
+    assert validate_blueprint(bp_m_pulse) == []
+
+    # Explicit mismatched pairs are rejected by validate_blueprint().
+    bad_oa = normalize_blueprint({"voice_and_model": {"stt_provider": "openai", "stt_model": "pulse"}})
+    assert any("incompatible" in e for e in validate_blueprint(bad_oa))
+    bad_sm = normalize_blueprint({"voice_and_model": {"stt_provider": "smallest", "stt_model": "gpt-transcribe"}})
+    assert any("incompatible" in e for e in validate_blueprint(bad_sm))

@@ -187,7 +187,7 @@ _PULSE_MULTI_MODES: frozenset[str] = frozenset(
 def _is_smallest_stt(vm: dict[str, Any]) -> bool:
     provider = str(vm.get("stt_provider") or "").strip().lower()
     model = str(vm.get("stt_model") or "").strip().lower()
-    if provider in ("smallest", "smallestai"):
+    if provider in ("smallest", "smallestai", "pulse"):
         return True
     if not provider and model == "pulse":
         return True
@@ -230,8 +230,12 @@ def _build_stt(vm: dict[str, Any], *, company_name: str, agent_name: str) -> Any
 
         pulse_lang = _resolve_pulse_language(vm)
         endpointing_ms = max(100, min(int(vm.get("pulse_endpointing_ms") or 300), 1000))
+        pulse_model = str(vm.get("stt_model") or "pulse").strip() or "pulse"
+        if pulse_model.lower().startswith("gpt-"):
+            log.warning("Incompatible stt_provider='smallest' with stt_model=%r; falling back to 'pulse'", pulse_model)
+            pulse_model = "pulse"
         return smallestai.STT(
-            model=str(vm.get("stt_model") or "pulse").strip() or "pulse",
+            model=pulse_model,
             language=pulse_lang,
             sample_rate=16000,
             endpointing=True,
@@ -258,6 +262,9 @@ def _build_stt(vm: dict[str, Any], *, company_name: str, agent_name: str) -> Any
         configured_keywords=list(vm.get("stt_keywords") or []),
     )
     stt_model = str(vm.get("stt_model") or "gpt-transcribe").strip()
+    if stt_model.lower() == "pulse":
+        log.warning("Incompatible stt_provider='openai' with stt_model='pulse'; falling back to 'gpt-transcribe'")
+        stt_model = "gpt-transcribe"
     options: dict[str, Any] = {}
     if not stt_model.startswith(("gpt-realtime-whisper", "gpt-live-transcribe")):
         prefix_ms = max(100, min(int(vm.get("openai_stt_prefix_ms") or 250), 800))

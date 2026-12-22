@@ -847,3 +847,17 @@ def test_build_llm_stt_tts_golden_config_and_openai_fallback(monkeypatch) -> Non
     _build_tts({"tts_max_buffer_ms": 0, "tts_use_continuations": False})
     assert captured["tts"]["max_buffer_delay_ms"] == 0
     assert captured["tts"]["use_continuations"] is False
+
+    # Alias stt_provider='pulse' routes to SmallestAI Pulse, and mismatched pairs never crash upstream.
+    captured.clear()
+    _build_stt({"stt_provider": "pulse"}, company_name="Acme", agent_name="Priya")
+    assert captured["smallest_stt"]["model"] == "pulse"
+    assert captured["smallest_stt"]["language"] == "indic"
+
+    captured.clear()
+    _build_stt({"stt_provider": "openai", "stt_model": "pulse"}, company_name="Acme", agent_name="Priya")
+    assert captured["openai_stt"]["model"] == "gpt-transcribe"
+
+    captured.clear()
+    _build_stt({"stt_provider": "smallest", "stt_model": "gpt-transcribe"}, company_name="Acme", agent_name="Priya")
+    assert captured["smallest_stt"]["model"] == "pulse"
