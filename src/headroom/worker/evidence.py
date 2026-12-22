@@ -64,13 +64,55 @@ def is_passive_invitation(text: str) -> bool:
     return bool(_PASSIVE_INVITATION_RE.search(str(text or "")))
 
 
+_INDIC_DIGIT_TRANS = str.maketrans(
+    "०१२३४५६७८९"  # Devanagari
+    "౦౧౨౩౪౫౬౭౮౯"  # Telugu
+    "೦೧೨೩೪೫೬೭೮೯"  # Kannada
+    "௦௧௨௩௪௫௬௭൮൯"  # Tamil
+    "൦൧൨൩൪൫൬൭൮൯",  # Malayalam
+    "0123456789" * 5,
+)
+
+_CLOSING_THANKS_RE = re.compile(
+    r"(?:\b(?:thank\s+you|thanks|have\s+a\s+(?:good|great|nice)\s+day|goodbye|bye)\b|"
+    r"ధన్యవాద|థాంక్స్|థాంక్యూ|మంచి\s*రోజు|ఉంటానం|ఉంటాను|నమస్కార|"
+    r"धन्यवाद|शुक्रिया|दिन\s*शुभ|नमस्ते|"
+    r"ಧನ್ಯವಾದ|ಒಳ್ಳೆಯ\s*ದಿನ|ನಮಸ್ಕಾರ|"
+    r"நன்றி|நல்ல\s*நாள்|வணக்கம்|"
+    r"നന്ദി|നല്ല\s*ദിവസം|നമസ്കാരം)",
+    re.IGNORECASE,
+)
+
+
+def normalize_indic_digits(text: str) -> str:
+    """Convert Devanagari/Telugu/Kannada/Tamil/Malayalam numerals to ASCII 0-9."""
+    return str(text or "").translate(_INDIC_DIGIT_TRANS)
+
+
+def has_closing_thanks(text: str) -> bool:
+    """Return True if an assistant turn already includes a warm thank-you or goodbye."""
+    return bool(_CLOSING_THANKS_RE.search(str(text or "")))
+
+
+def fallback_goodbye_for_language(lang_code: str) -> str:
+    return {
+        "te": "మీ సమయానికి ధన్యవాదాలు అండి. మంచి రోజు అండి, నమస్కారం.",
+        "hi": "आपके समय के लिए धन्यवाद जी। आपका दिन शुभ हो, नमस्कार।",
+        "kn": "ನಿಮ್ಮ ಸಮಯಕ್ಕೆ ಧನ್ಯವಾದಗಳು. ಒಳ್ಳೆಯ ದಿನ, ನಮಸ್ಕಾರ.",
+        "ta": "உங்கள் நேரத்திற்கு நன்றி. நல்ல நாள், வணக்கம்.",
+        "ml": "നിങ്ങളുടെ സമയത്തിന് നന്ദി. നല്ല ദിവസം, നമസ്കാരം.",
+        "en": "Thank you for your time. Have a great day!",
+    }.get(lang_code, "Thank you for your time. Have a great day!")
+
+
 def strip_foreign_indic_words(text: str, active_lang_code: str) -> str:
-    """Drop tokens containing Indic script characters outside the active regional language."""
+    """Normalize Indic numerals to ASCII and drop tokens containing foreign Indic letters."""
+    normalized = normalize_indic_digits(text)
     active_re = _SCRIPT_RANGES.get(active_lang_code)
-    if not active_re or not text:
-        return text
+    if not active_re or not normalized:
+        return normalized
     cleaned_tokens: list[str] = []
-    for tok in str(text).split():
+    for tok in str(normalized).split():
         has_foreign = False
         for ch in tok:
             cp = ord(ch)

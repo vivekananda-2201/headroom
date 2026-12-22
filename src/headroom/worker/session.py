@@ -22,6 +22,8 @@ from headroom.worker.control_client import WorkerControlClient
 from headroom.worker.evidence import (
     FINAL_GOODBYE_DIRECTIVE,
     clean_stt_text,
+    fallback_goodbye_for_language,
+    has_closing_thanks,
     is_passive_invitation,
     iter_tts_clauses,
 )
@@ -259,7 +261,7 @@ def _build_tts(vm: dict[str, Any]) -> Any:
 
 _VAD_PRESETS: dict[str, tuple[float, float]] = {
     "fast": (0.25, 0.70),
-    "balanced": (0.40, 1.00),
+    "balanced": (0.30, 0.75),
     "patient": (0.50, 1.80),
 }
 
@@ -269,8 +271,8 @@ def resolve_vad_timings(vm: dict[str, Any]) -> tuple[float, float]:
     preset = str(vm.get("vad_preset") or "").strip().lower()
     if preset in _VAD_PRESETS:
         return _VAD_PRESETS[preset]
-    min_sil = float(vm["vad_min_silence"]) if vm.get("vad_min_silence") is not None else 0.40
-    max_delay = float(vm["endpointing_max_delay"]) if vm.get("endpointing_max_delay") is not None else 1.00
+    min_sil = float(vm["vad_min_silence"]) if vm.get("vad_min_silence") is not None else 0.30
+    max_delay = float(vm["endpointing_max_delay"]) if vm.get("endpointing_max_delay") is not None else 0.75
     return max(0.25, min_sil), max(0.30, max_delay)
 
 
@@ -279,8 +281,8 @@ def build_turn_handling(vm: dict[str, Any]) -> dict[str, Any]:
     preemptive_gen = bool(vm.get("preemptive_generation", True))
     _, max_delay = resolve_vad_timings(vm)
     min_dur = float(vm["interrupt_min_seconds"]) if vm.get("interrupt_min_seconds") is not None else 0.65
-    false_timeout = float(vm["false_interruption_timeout"]) if vm.get("false_interruption_timeout") is not None else 1.50
-    min_ep = float(vm["endpointing_min_delay"]) if vm.get("endpointing_min_delay") is not None else 0.20
+    false_timeout = float(vm["false_interruption_timeout"]) if vm.get("false_interruption_timeout") is not None else 0.85
+    min_ep = float(vm["endpointing_min_delay"]) if vm.get("endpointing_min_delay") is not None else 0.10
     min_words = int(vm["interrupt_min_words"]) if vm.get("interrupt_min_words") is not None else 2
     return {
         "turn_detection": "vad",
@@ -453,16 +455,18 @@ async def _iter_frames(frames: list[Any]) -> AsyncIterable[Any]:
 async def wait_and_close_session(
     sess: Any,
     *,
-    sip_drain_seconds: float = 1.8,
+    sip_drain_seconds: float = 1.2,
     max_wait_seconds: float = 12.0,
-    initial_grace_seconds: float = 0.6,
+    initial_grace_seconds: float = 1.6,
     sleep: Any = asyncio.sleep,
+    goodbye_check: Any = None,
+    fallback_goodbye: str = "",
 ) -> None:
-    """Wait for active goodbye TTS playout to finish plus SIP buffer drain before closing room."""
+    """Wait for active goodbye TTS playout to finish (speaking fallback farewell if absent) before closing."""
     if sess is None:
         return
     deadline = time.monotonic() + max(0.5, max_wait_seconds)
-    # Give LLM/TTS a brief moment to kick off the goodbye speech after end_call returns.
+    # Give LLM/TTS enough time to kick off the Round-2 goodbye speech after end_call returns.
     if initial_grace_seconds > 0:
         await sleep(initial_grace_seconds)
 
@@ -481,6 +485,16 @@ async def wait_and_close_session(
             await sleep(0.15)
             continue
         break
+
+    if goodbye_check is not None and fallback_goodbye and not bool(goodbye_check()):
+        say_fn = getattr(sess, "say", None)
+        if callable(say_fn):
+            try:
+                handle = await say_fn(fallback_goodbye, allow_interruptions=False)
+                if handle is not None and callable(getattr(handle, "wait_for_playout", None)):
+                    await asyncio.wait_for(handle.wait_for_playout(), timeout=6.0)
+            except Exception:
+                log.warning("Fallback goodbye playout skipped")
 
     if sip_drain_seconds > 0:
         await sleep(sip_drain_seconds)
@@ -641,13 +655,22 @@ async def handle_job(ctx: Any) -> None:
     audio_filter = _make_noise_filter(vm)
     first_clause_chars = int(vm.get("tts_first_clause_chars") or 18)
 
-    async def _close_after_reply(sip_drain_seconds: float = 1.8) -> None:
+    async def _close_after_reply(sip_drain_seconds: float = 1.2) -> None:
         if state.closing:
             return
         state.closing = True
         try:
             sess = session_ref.get("session")
-            await wait_and_close_session(sess, sip_drain_seconds=sip_drain_seconds)
+            await wait_and_close_session(
+                sess,
+                sip_drain_seconds=sip_drain_seconds,
+                initial_grace_seconds=1.6,
+                goodbye_check=lambda: bool(
+                    state.outcome in ("FAILED", "CALLER_AWAY")
+                    or (state.agent_turns and has_closing_thanks(state.agent_turns[-1]))
+                ),
+                fallback_goodbye=fallback_goodbye_for_language(state.language_code),
+            )
         except Exception:
             log.warning("Error during close_after_reply for %s", call_id)
 
@@ -674,7 +697,7 @@ async def handle_job(ctx: Any) -> None:
         return new_prompt
 
     async def _on_mark_finished() -> None:
-        asyncio.create_task(_close_after_reply(1.8))
+        asyncio.create_task(_close_after_reply(1.2))
 
     class HeadroomVoiceAgent(Agent):
         def __init__(self, instructions: str, tools: list[Any]) -> None:
@@ -876,6 +899,7 @@ async def handle_job(ctx: Any) -> None:
             getattr(ev, "function_call_outputs", None),
             spoke_text=state.last_turn_spoke,
             single_turn_enabled=bool(orch.get("single_turn_state_tools", True)),
+            last_agent_text=state.agent_turns[-1] if state.agent_turns else "",
         ) and hasattr(ev, "cancel_tool_reply"):
             ev.cancel_tool_reply()
 

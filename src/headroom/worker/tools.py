@@ -14,7 +14,7 @@ log = logging.getLogger("headroom.worker.tools")
 from headroom.blueprint import claim_guards_by_outcome, code_to_lang, lang_to_code
 from headroom.sandbox import ToolContext, execute_python_tool
 from headroom.worker.control_client import WorkerControlClient
-from headroom.worker.evidence import is_passive_invitation, looks_like_question, missing_claimed_tool
+from headroom.worker.evidence import has_closing_thanks, is_passive_invitation, looks_like_question, missing_claimed_tool
 from headroom.worker.language import can_switch_language
 
 
@@ -74,20 +74,28 @@ def should_cancel_tool_reply(
     *,
     spoke_text: bool,
     single_turn_enabled: bool = True,
+    last_agent_text: str = "",
 ) -> bool:
     """Suppress redundant Round-2 LLM call ONLY when Round 1 already emitted spoken text.
 
-    Never cancels Round 2 when `switch_language` succeeded or when a non-state webhook tool ran.
+    Never cancels Round 2 when `switch_language` succeeded, when a non-state webhook tool ran,
+    or when `end_call` fired without an actual closing thank-you/goodbye in `last_agent_text`.
     """
     calls = list(function_calls or ())
     if not calls or not spoke_text:
         return False
     if not single_turn_enabled:
-        return any(str(getattr(fc, "name", "") or "") in ("end_call", "finish_call") for fc in calls)
+        return any(
+            str(getattr(fc, "name", "") or "") in ("end_call", "finish_call")
+            and (not last_agent_text or has_closing_thanks(last_agent_text))
+            for fc in calls
+        )
     outputs = list(function_call_outputs or ())
     for idx, fc in enumerate(calls):
         name = str(getattr(fc, "name", "") or "")
         if name not in _STATE_ONLY_TOOLS:
+            return False
+        if name in ("end_call", "finish_call") and last_agent_text and not has_closing_thanks(last_agent_text):
             return False
         parsed = _parse_tool_output(outputs[idx]) if idx < len(outputs) else {}
         if name == "switch_language" and (parsed.get("ok") is True or parsed.get("switched") is True):
@@ -454,7 +462,8 @@ def build_call_tools(
                 raw_schema={
                     "name": "end_call",
                     "description": (
-                        "End the call ONLY after the caller explicitly says goodbye / nothing else needed, "
+                        "End the call ONLY after delivering a brief confirmation and warm thank-you/goodbye sentence "
+                        "in the active language, when the caller explicitly says goodbye / nothing else needed, "
                         "opts out (DNC), declines clearly, or completes a confirmed closing. "
                         "NEVER call after a single greeting, company overview, or bare 'Thank you'/'Okay'."
                     ),

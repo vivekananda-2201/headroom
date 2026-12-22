@@ -499,7 +499,8 @@ async def test_indic_switch_regex_auto_detect_and_guard_rules(monkeypatch: pytes
     assert stt_kwargs["turn_detection"]["silence_duration_ms"] == 180
 
     th = build_turn_handling({})
-    assert th["endpointing"]["min_delay"] == 0.20
+    assert th["endpointing"]["min_delay"] == 0.10
+    assert th["interruption"]["false_interruption_timeout"] == 0.85
     assert extract_turn_latency_ms({"e2e_latency": 0.642}) == 642.0
     assert extract_turn_latency_ms({"llm_node_ttft": 0.31, "tts_node_ttfb": 0.19}) == 500.0
 
@@ -640,7 +641,7 @@ def test_stt_active_scoping_regional_switch_guard_and_barge_in_presets() -> None
 
     # vad_preset & barge-in turn_handling honoring explicit 0 and custom bounds.
     assert resolve_vad_timings({"vad_preset": "fast"}) == (0.25, 0.70)
-    assert resolve_vad_timings({"vad_preset": "balanced"}) == (0.40, 1.00)
+    assert resolve_vad_timings({"vad_preset": "balanced"}) == (0.30, 0.75)
     assert resolve_vad_timings({"vad_preset": "patient"}) == (0.50, 1.80)
     assert resolve_vad_timings({"vad_preset": "custom", "vad_min_silence": 0.42, "endpointing_max_delay": 1.2}) == (0.42, 1.2)
     th = build_turn_handling({
@@ -657,7 +658,7 @@ def test_stt_active_scoping_regional_switch_guard_and_barge_in_presets() -> None
         "resume_false_interruption": True,
         "false_interruption_timeout": 1.20,
     }
-    assert th["endpointing"]["max_delay"] == 1.00
+    assert th["endpointing"]["max_delay"] == 0.75
 
     # Safe PSTN defaults when fields are omitted.
     th_def = build_turn_handling({})
@@ -720,11 +721,59 @@ def test_short_yes_cues_hello_exclusion_and_single_turn_verify_prompt() -> None:
 
 
 def test_strip_foreign_indic_words_removes_malayalam_leak_in_telugu() -> None:
-    from headroom.worker.evidence import strip_foreign_indic_words
+    from headroom.worker.evidence import fallback_goodbye_for_language, has_closing_thanks, strip_foreign_indic_words
+    from headroom.worker.tools import should_cancel_tool_reply
 
     mixed = "సరే అండి. മുഴువൻ మొత్తం ₹1,50,260 చెల్లించండి — Acme Automotive"
     cleaned = strip_foreign_indic_words(mixed, "te")
     assert "മുഴ" not in cleaned
     assert "సరే అండి." in cleaned and "మొత్తం ₹1,50,260 చెల్లించండి" in cleaned and "Acme Automotive" in cleaned
+    # Kannada digits inside Telugu date normalize cleanly to ASCII instead of disappearing.
+    assert strip_foreign_indic_words("ఒక వారం అంటే ೨೦೨೬-೧೨-೨೯న", "te") == "ఒక వారం అంటే 2026-12-29న"
     # English mode preserves text untouched.
     assert strip_foreign_indic_words("Hello నమస్కారం world", "en") == "Hello నమస్కారం world"
+
+    # end_call must NOT cancel Round 2 if Round 1 only said "సరే అండి," without thanks/goodbye.
+    ec = [SimpleNamespace(name="end_call")]
+    assert should_cancel_tool_reply(ec, [SimpleNamespace(output='{"ok": true}')], spoke_text=True, last_agent_text="సరే అండి,") is False
+    assert should_cancel_tool_reply(
+        ec, [SimpleNamespace(output='{"ok": true}')], spoke_text=True,
+        last_agent_text="ధన్యవాదాలు అండి, డిసెంబర్ 29న చెల్లిస్తారని నమోదు చేశాను. మంచి రోజు అండి.",
+    ) is True
+    assert has_closing_thanks(fallback_goodbye_for_language("te")) is True
+    assert has_closing_thanks(fallback_goodbye_for_language("en")) is True
+
+
+@pytest.mark.asyncio
+async def test_wait_and_close_session_speaks_fallback_goodbye_when_missing() -> None:
+    from headroom.worker.session import wait_and_close_session
+
+    events: list[str] = []
+
+    class _FakeHandle:
+        async def wait_for_playout(self) -> None:
+            events.append("goodbye_playout")
+
+    class _FakeSession:
+        current_speech = None
+        agent_state = "listening"
+
+        async def say(self, text: str, allow_interruptions: bool = False):
+            events.append(f"say:{text}:{allow_interruptions}")
+            return _FakeHandle()
+
+        async def aclose(self) -> None:
+            events.append("aclose")
+
+    async def _noop_sleep(_sec: float) -> None:
+        pass
+
+    await wait_and_close_session(
+        _FakeSession(),
+        sip_drain_seconds=1.2,
+        initial_grace_seconds=0.0,
+        sleep=_noop_sleep,
+        goodbye_check=lambda: False,
+        fallback_goodbye="Thank you!",
+    )
+    assert events == ["say:Thank you!:False", "goodbye_playout", "aclose"]

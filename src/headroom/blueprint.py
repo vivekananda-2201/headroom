@@ -481,7 +481,9 @@ def format_calendar_anchor(now_utc: datetime | None = None, tz_name: str = "Asia
         "(e.g., today, tomorrow, day after tomorrow, in N days, one week, next week, next Monday, end of month), "
         "immediately resolve it to the matching YYYY-MM-DD from the Calendar Reference above — "
         "do NOT repeatedly ask for an exact calendar date. For 'one week' / 'next week' without a named weekday, "
-        "use the +1 week date; confirm that resolved date once cleanly and proceed."
+        "use the +1 week date; confirm that resolved date once cleanly and proceed. "
+        "Always speak dates naturally in words with standard ASCII digits only (e.g., 'December 29' or 'డిసెంబర్ 29'), "
+        "never raw ISO YYYY-MM-DD strings or foreign-script digits."
     )
 
 
