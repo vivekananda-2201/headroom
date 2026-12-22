@@ -156,3 +156,40 @@ def test_compile_system_prompt_injects_ist_calendar_anchor_for_relative_dates() 
     prompt = compile_system_prompt(bp, {"customer_name": "Ravi"}, active_language="Telugu", now=fixed_utc)
     assert "Tue 2026-12-29 (+1 week)" in prompt
     assert "Relative Date Rule:" in prompt
+
+
+def test_golden_voice_defaults_schema_and_anti_monologue_prompt() -> None:
+    bp = normalize_blueprint(
+        {
+            "identity": {"agent_name": "Priya", "spoken_company_name": "Demo Co"},
+            "voice_and_model": {
+                "auto_detect_language_switch": True,
+                "supported_languages": ["Telugu", "Hindi", "English"],
+            },
+        }
+    )
+    assert validate_blueprint(bp) == []
+    vm = bp["voice_and_model"]
+    assert vm["llm_model"] == "gpt-5.4-mini"
+    assert vm["service_tier"] == "priority"
+    assert vm["reasoning_effort"] == "none"
+    assert vm["stt_provider"] == "smallest"
+    assert vm["stt_model"] == "pulse"
+    assert vm["pulse_language"] == "indic"
+    assert vm["pulse_endpointing_ms"] == 300
+    assert vm["tts_sample_rate"] == 24000
+    assert vm["tts_max_buffer_ms"] == 3000
+    assert vm["tts_use_continuations"] is True
+    assert vm["vad_threshold"] == 0.60
+    assert vm["vad_min_speech"] == 0.18
+    assert vm["vad_min_silence"] == 0.25
+    assert vm["endpointing_min_delay"] == 0.05
+    assert vm["endpointing_max_delay"] == 0.60
+    assert vm["interrupt_min_seconds"] == 0.35
+    assert vm["interrupt_min_words"] == 0
+    assert vm["resume_false_interruption"] is False
+    assert vm["allow_interrupt_opening"] is True
+
+    prompt = compile_system_prompt(bp, {"customer_name": "Ravi"}, active_language="Telugu")
+    assert "Output ONLY the exact words to speak aloud" in prompt
+    assert "Gujarati/Marathi/Kannada" in prompt

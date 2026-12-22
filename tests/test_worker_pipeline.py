@@ -499,7 +499,7 @@ async def test_indic_switch_regex_auto_detect_and_guard_rules(monkeypatch: pytes
     assert stt_kwargs["turn_detection"]["silence_duration_ms"] == 180
 
     th = build_turn_handling({})
-    assert th["endpointing"]["min_delay"] == 0.10
+    assert th["endpointing"]["min_delay"] == 0.05
     assert th["interruption"]["false_interruption_timeout"] == 0.85
     assert extract_turn_latency_ms({"e2e_latency": 0.642}) == 642.0
     assert extract_turn_latency_ms({"llm_node_ttft": 0.31, "tts_node_ttfb": 0.19}) == 500.0
@@ -660,11 +660,12 @@ def test_stt_active_scoping_regional_switch_guard_and_barge_in_presets() -> None
     }
     assert th["endpointing"]["max_delay"] == 0.75
 
-    # Safe PSTN defaults when fields are omitted.
+    # Golden lab defaults when fields are omitted.
     th_def = build_turn_handling({})
-    assert th_def["interruption"]["min_words"] == 2
-    assert th_def["interruption"]["min_duration"] == 0.65
-    assert th_def["interruption"]["resume_false_interruption"] is True
+    assert th_def["interruption"]["min_words"] == 0
+    assert th_def["interruption"]["min_duration"] == 0.35
+    assert th_def["interruption"]["resume_false_interruption"] is False
+    assert th_def["endpointing"] == {"min_delay": 0.05, "max_delay": 0.60}
 
     # Schema bounds catch invalid barge-in overrides cleanly.
     bad_bp = normalize_blueprint({"voice_and_model": {"vad_threshold": 1.5, "interrupt_min_seconds": 0.05}})
@@ -777,3 +778,72 @@ async def test_wait_and_close_session_speaks_fallback_goodbye_when_missing() -> 
         fallback_goodbye="Thank you!",
     )
     assert events == ["say:Thank you!:False", "goodbye_playout", "aclose"]
+
+
+def test_build_llm_stt_tts_golden_config_and_openai_fallback(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+    from headroom.worker.session import _build_llm, _build_stt, _build_tts
+
+    captured: dict[str, dict] = {}
+
+    class _CapLLM:
+        def __init__(self, **kw):
+            captured["llm"] = kw
+
+    class _CapSmallestSTT:
+        def __init__(self, **kw):
+            captured["smallest_stt"] = kw
+
+    class _CapOpenAISTT:
+        def __init__(self, **kw):
+            captured["openai_stt"] = kw
+
+    class _CapTTS:
+        def __init__(self, **kw):
+            captured["tts"] = kw
+
+    monkeypatch.setenv("SMALLEST_TTS_VOICE_ID", "voice_golden123")
+    monkeypatch.setitem(
+        sys.modules,
+        "livekit.plugins",
+        SimpleNamespace(
+            openai=SimpleNamespace(LLM=_CapLLM, STT=_CapOpenAISTT),
+            smallestai=SimpleNamespace(STT=_CapSmallestSTT, TTS=_CapTTS),
+        ),
+    )
+
+    _build_llm({})
+    assert captured["llm"]["model"] == "gpt-5.4-mini"
+    assert captured["llm"]["service_tier"] == "priority"
+    assert captured["llm"]["reasoning_effort"] == "none"
+
+    _build_stt(
+        {"stt_provider": "smallest", "stt_model": "pulse", "supported_languages": ["Telugu", "Hindi", "English"]},
+        company_name="Acme",
+        agent_name="Priya",
+    )
+    assert captured["smallest_stt"]["model"] == "pulse"
+    assert captured["smallest_stt"]["language"] == "indic"
+    assert captured["smallest_stt"]["endpointing_timeout_ms"] == 300
+    assert captured["smallest_stt"]["sample_rate"] == 16000
+
+    # gpt-4o-transcribe rejects language lists; verify safe auto-detect fallback.
+    _build_stt(
+        {"stt_provider": "openai", "stt_model": "gpt-4o-transcribe", "default_language": "Telugu", "supported_languages": ["Telugu", "Hindi", "English"]},
+        company_name="Acme",
+        agent_name="Priya",
+    )
+    assert captured["openai_stt"]["detect_language"] is True
+    assert captured["openai_stt"]["language"] == ""
+    assert captured["openai_stt"]["turn_detection"]["silence_duration_ms"] == 280
+
+    _build_tts({})
+    assert captured["tts"]["sample_rate"] == 24000
+    assert captured["tts"]["max_buffer_delay_ms"] == 3000
+    assert captured["tts"]["use_continuations"] is True
+
+    # Explicit 0 buffer must be honored, never coerced back to 3000.
+    _build_tts({"tts_max_buffer_ms": 0, "tts_use_continuations": False})
+    assert captured["tts"]["max_buffer_delay_ms"] == 0
+    assert captured["tts"]["use_continuations"] is False

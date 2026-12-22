@@ -22,36 +22,39 @@ DEFAULT_VOICE_AND_MODEL: dict[str, Any] = {
     "supported_languages": ["Telugu", "English", "Hindi"],
     "allow_language_switch": True,
     "auto_detect_language_switch": False,
-    "allow_interrupt_opening": False,
+    "allow_interrupt_opening": True,
     "noise_cancellation": "webrtc",
-    "llm_model": "gpt-6-luna",
+    "llm_model": "gpt-5.4-mini",
     "service_tier": "priority",
+    "reasoning_effort": "none",
     "temperature": 0.3,
     "max_completion_tokens": 220,
     "tts_provider": "smallest",
     "tts_voice": "",
     "tts_model": "lightning_v3.1_pro",
-    "tts_sample_rate": 16000,
+    "tts_sample_rate": 24000,
     "tts_speed": 1.0,
-    "tts_max_buffer_ms": 100,
-    "tts_first_clause_chars": 18,
-    "stt_provider": "openai",
-    "stt_model": "gpt-transcribe",
+    "tts_max_buffer_ms": 3000,
+    "tts_use_continuations": True,
+    "tts_first_clause_chars": 60,
+    "stt_provider": "smallest",
+    "stt_model": "pulse",
+    "pulse_language": "indic",
     "stt_keywords": [],
     "openai_stt_prefix_ms": 250,
     "openai_stt_silence_ms": 280,
-    "pulse_endpointing_ms": 280,
+    "pulse_endpointing_ms": 300,
     "auto_gain_control": False,
-    "vad_preset": "balanced",
-    "vad_min_silence": 0.30,
-    "vad_min_speech": 0.25,
-    "vad_threshold": 0.80,
-    "endpointing_min_delay": 0.15,
-    "endpointing_max_delay": 0.90,
-    "interrupt_min_seconds": 0.70,
-    "interrupt_min_words": 2,
+    "vad_preset": "custom",
+    "vad_min_silence": 0.25,
+    "vad_min_speech": 0.18,
+    "vad_threshold": 0.60,
+    "endpointing_min_delay": 0.05,
+    "endpointing_max_delay": 0.60,
+    "interrupt_min_seconds": 0.35,
+    "interrupt_min_words": 0,
     "resume_false_interruption": False,
-    "false_interruption_timeout": 1.50,
+    "false_interruption_timeout": 0.85,
     "user_away_timeout": 10.0,
     "preemptive_generation": True,
     "preemptive_tts": True,
@@ -127,16 +130,26 @@ _BLUEPRINT_SCHEMA: dict[str, Any] = {
                 "noise_cancellation": {"type": "string", "enum": ["off", "webrtc"]},
                 "llm_model": {"type": "string", "minLength": 1},
                 "service_tier": {"type": "string"},
+                "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high"]},
                 "temperature": {"type": "number", "minimum": 0.0, "maximum": 2.0},
                 "max_completion_tokens": {"type": "integer", "minimum": 16, "maximum": 4096},
+                "tts_provider": {"type": "string"},
                 "tts_voice": {"type": "string"},
+                "tts_model": {"type": "string"},
                 "tts_sample_rate": {"type": "integer", "enum": [8000, 16000, 24000]},
                 "tts_speed": {"type": "number", "minimum": 0.5, "maximum": 2.0},
-                "tts_max_buffer_ms": {"type": "integer", "minimum": 0, "maximum": 3000},
-                "tts_first_clause_chars": {"type": "integer", "minimum": 15, "maximum": 100},
+                "tts_max_buffer_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
+                "tts_use_continuations": {"type": "boolean"},
+                "tts_first_clause_chars": {"type": "integer", "minimum": 15, "maximum": 120},
+                "stt_provider": {"type": "string", "enum": ["openai", "smallest", "smallestai"]},
                 "stt_model": {"type": "string"},
+                "pulse_language": {"type": "string", "minLength": 1},
+                "pulse_endpointing_ms": {"type": "integer", "minimum": 100, "maximum": 1000},
                 "openai_stt_prefix_ms": {"type": "integer", "minimum": 100, "maximum": 800},
                 "openai_stt_silence_ms": {"type": "integer", "minimum": 40, "maximum": 600},
+                "preemptive_generation": {"type": "boolean"},
+                "preemptive_tts": {"type": "boolean"},
+                "parallel_tool_calls": {"type": "boolean"},
                 "auto_gain_control": {"type": "boolean"},
                 "vad_preset": {"type": "string", "enum": ["fast", "balanced", "patient", "custom"]},
                 "vad_min_silence": {"type": "number", "minimum": 0.25, "maximum": 1.5},
@@ -534,7 +547,9 @@ def compile_system_prompt(
             f"Language Rules: Respond in {lang_name} for this turn using strictly {lang_name} script "
             "(never mix in another Indic script like Kannada/Tamil/Malayalam). Smoothly match whichever supported language "
             f"({supported}) the caller speaks right away — do NOT ask permission to switch languages. "
-            "Never switch back to English because of isolated loanwords, brand names, numbers, or short words like OK/Yes/order."
+            "Never switch back to English because of isolated loanwords, brand names, numbers, or short words like OK/Yes/order. "
+            "If a short caller phrase arrives in an unsupported Indic script due to ASR noise (e.g., Gujarati/Marathi/Kannada), "
+            f"interpret it phonetically in {lang_name} and reply strictly in a supported language ({supported})."
         )
     elif vm.get("allow_language_switch", True):
         parts.append(
@@ -546,7 +561,8 @@ def compile_system_prompt(
         parts.append(f"Language Rules: Respond strictly in {lang_name} for the entire call.")
 
     parts.append(
-        "Voice Style: Speak naturally in 1 to 3 short sentences. Ask strictly one question at a time. "
+        "Voice Style: Output ONLY the exact words to speak aloud — never include notes, analysis, rule checks, "
+        "or English self-talk. Speak naturally in 1 to 3 short sentences. Ask strictly one question at a time. "
         "Never fabricate details, figures, dates, or registrations not present in your instructions, tools, or Call Data, "
         "and never mention or apologize for missing fields. Never claim an enquiry, order, "
         "complaint, callback, or payment promise has been recorded until its corresponding tool confirms success."

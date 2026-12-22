@@ -179,26 +179,68 @@ async def finalize_and_upload_recording(
         return None
 
 
+_PULSE_MULTI_MODES: frozenset[str] = frozenset(
+    {"indic", "multi", "multi-indic", "multi-south-indic", "north_indic", "multi-eu", "multi-asian"}
+)
+
+
+def _is_smallest_stt(vm: dict[str, Any]) -> bool:
+    provider = str(vm.get("stt_provider") or "").strip().lower()
+    model = str(vm.get("stt_model") or "").strip().lower()
+    if provider in ("smallest", "smallestai"):
+        return True
+    if not provider and model == "pulse":
+        return True
+    return False
+
+
+def _resolve_pulse_language(vm: dict[str, Any]) -> str:
+    explicit = str(vm.get("pulse_language") or "").strip()
+    if explicit:
+        return explicit
+    default_lang = str(vm.get("default_language") or "English")
+    supported = [x for x in (vm.get("supported_languages") or [default_lang]) if str(x or "").strip()]
+    if len(supported) > 1 or bool(vm.get("auto_detect_language_switch", False)) or bool(vm.get("allow_language_switch", True)):
+        return "indic"
+    return lang_to_code(default_lang, default="en")
+
+
 def _build_llm(vm: dict[str, Any]) -> Any:
     from livekit.plugins import openai
 
-    model = str(vm.get("llm_model") or "gpt-6-luna").strip()
+    model = str(vm.get("llm_model") or "gpt-5.4-mini").strip()
     kwargs: dict[str, Any] = {
         "model": model,
         "max_completion_tokens": int(vm.get("max_completion_tokens") or 220),
         "parallel_tool_calls": bool(vm.get("parallel_tool_calls", True)),
     }
-    tier = str(vm.get("service_tier") or "priority").strip()
+    tier = str(vm.get("service_tier") if vm.get("service_tier") is not None else "priority").strip()
     if tier:
         kwargs["service_tier"] = tier
     if model.startswith(("gpt-5", "gpt-6")):
-        kwargs["reasoning_effort"] = "none"
+        kwargs["reasoning_effort"] = str(vm.get("reasoning_effort") or "none").strip() or "none"
     else:
         kwargs["temperature"] = float(vm.get("temperature") or 0.3)
     return openai.LLM(**kwargs)
 
 
 def _build_stt(vm: dict[str, Any], *, company_name: str, agent_name: str) -> Any:
+    if _is_smallest_stt(vm):
+        from livekit.plugins import smallestai
+
+        pulse_lang = _resolve_pulse_language(vm)
+        endpointing_ms = max(100, min(int(vm.get("pulse_endpointing_ms") or 300), 1000))
+        return smallestai.STT(
+            model=str(vm.get("stt_model") or "pulse").strip() or "pulse",
+            language=pulse_lang,
+            sample_rate=16000,
+            endpointing=True,
+            endpointing_timeout_ms=endpointing_ms,
+            vad_events=True,
+            finalize_on_flush=True,
+            format=True,
+        )
+
     from livekit.plugins import openai
 
     default_lang = str(vm.get("default_language") or "English")
@@ -217,7 +259,7 @@ def _build_stt(vm: dict[str, Any], *, company_name: str, agent_name: str) -> Any
     )
     stt_model = str(vm.get("stt_model") or "gpt-transcribe").strip()
     options: dict[str, Any] = {}
-    if stt_model.startswith("gpt-transcribe"):
+    if not stt_model.startswith(("gpt-realtime-whisper", "gpt-live-transcribe")):
         prefix_ms = max(100, min(int(vm.get("openai_stt_prefix_ms") or 250), 800))
         silence_ms = max(180, min(int(vm.get("openai_stt_silence_ms") or 280), 800))
         options["turn_detection"] = {
@@ -226,10 +268,17 @@ def _build_stt(vm: dict[str, Any], *, company_name: str, agent_name: str) -> Any
             "prefix_padding_ms": prefix_ms,
             "silence_duration_ms": silence_ms,
         }
+    supports_list = stt_model.startswith(("gpt-transcribe", "gpt-live-transcribe"))
+    if supports_list:
+        options["language"] = stt_langs if len(stt_langs) > 1 else stt_langs[0]
+        options["keywords"] = keywords or None
+    elif len(stt_langs) > 1:
+        options["language"] = ""
+        options["detect_language"] = True
+    else:
+        options["language"] = stt_langs[0]
     return openai.STT(
         model=stt_model,
-        language=stt_langs if len(stt_langs) > 1 else stt_langs[0],
-        keywords=keywords or None,
         use_realtime=True,
         **options,
     )
@@ -246,14 +295,17 @@ def _build_tts(vm: dict[str, Any]) -> Any:
     if model.startswith("lightning_v3") and voice_id and not voice_id.startswith("voice_") and env_voice:
         log.warning("tts_voice %r is incompatible with %s; falling back to SMALLEST_TTS_VOICE_ID", voice_id, model)
         voice_id = env_voice
-    max_buffer_delay_ms = max(0, min(int(vm.get("tts_max_buffer_ms") or 100), 3000))
-    sample_rate = int(vm.get("tts_sample_rate") or 16000)
+    raw_buf = vm.get("tts_max_buffer_ms")
+    max_buffer_delay_ms = max(0, min(int(raw_buf if raw_buf is not None else 3000), 5000))
+    sample_rate = int(vm.get("tts_sample_rate") or 24000)
+    use_continuations = bool(vm.get("tts_use_continuations", True))
     return smallestai.TTS(
         model=model,
         voice_id=voice_id or None,
         speed=float(vm.get("tts_speed") or 1.0),
         sample_rate=sample_rate,
         language="auto",
+        use_continuations=use_continuations,
         number_pronunciation_language=os.getenv("SMALLEST_NUMBER_LANGUAGE", "en"),
         max_buffer_delay_ms=max_buffer_delay_ms,
     )
@@ -271,8 +323,8 @@ def resolve_vad_timings(vm: dict[str, Any]) -> tuple[float, float]:
     preset = str(vm.get("vad_preset") or "").strip().lower()
     if preset in _VAD_PRESETS:
         return _VAD_PRESETS[preset]
-    min_sil = float(vm["vad_min_silence"]) if vm.get("vad_min_silence") is not None else 0.30
-    max_delay = float(vm["endpointing_max_delay"]) if vm.get("endpointing_max_delay") is not None else 0.75
+    min_sil = float(vm["vad_min_silence"]) if vm.get("vad_min_silence") is not None else 0.25
+    max_delay = float(vm["endpointing_max_delay"]) if vm.get("endpointing_max_delay") is not None else 0.60
     return max(0.25, min_sil), max(0.30, max_delay)
 
 
@@ -280,10 +332,10 @@ def build_turn_handling(vm: dict[str, Any]) -> dict[str, Any]:
     """Build LiveKit Agents v1.9+ turn_handling dict (replacing deprecated flat kwargs)."""
     preemptive_gen = bool(vm.get("preemptive_generation", True))
     _, max_delay = resolve_vad_timings(vm)
-    min_dur = float(vm["interrupt_min_seconds"]) if vm.get("interrupt_min_seconds") is not None else 0.65
+    min_dur = float(vm["interrupt_min_seconds"]) if vm.get("interrupt_min_seconds") is not None else 0.35
     false_timeout = float(vm["false_interruption_timeout"]) if vm.get("false_interruption_timeout") is not None else 0.85
-    min_ep = float(vm["endpointing_min_delay"]) if vm.get("endpointing_min_delay") is not None else 0.10
-    min_words = int(vm["interrupt_min_words"]) if vm.get("interrupt_min_words") is not None else 2
+    min_ep = float(vm["endpointing_min_delay"]) if vm.get("endpointing_min_delay") is not None else 0.05
+    min_words = int(vm["interrupt_min_words"]) if vm.get("interrupt_min_words") is not None else 0
     return {
         "turn_detection": "vad",
         "endpointing": {
@@ -294,7 +346,7 @@ def build_turn_handling(vm: dict[str, Any]) -> dict[str, Any]:
             "mode": "vad",
             "min_duration": min_dur,
             "min_words": min_words,
-            "resume_false_interruption": bool(vm.get("resume_false_interruption", True)),
+            "resume_false_interruption": bool(vm.get("resume_false_interruption", False)),
             "false_interruption_timeout": false_timeout,
         },
         "preemptive_generation": {
@@ -506,8 +558,8 @@ def _build_vad(vm: dict[str, Any]) -> Any:
 
     # livekit-agents TurnDetector enforces min_silence_duration >= 0.25s.
     min_silence, _ = resolve_vad_timings(vm)
-    min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.25
-    threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.80
+    min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.18
+    threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.60
     return silero.VAD.load(
         min_speech_duration=min_speech,
         min_silence_duration=min_silence,
@@ -646,14 +698,16 @@ async def handle_job(ctx: Any) -> None:
         verification_enabled=bool(ver.get("enabled", False)),
         verification_skip_on_short_yes=bool(ver.get("skip_on_short_yes", False)),
     )
-    usage = UsageCollector(model=str(vm.get("llm_model") or "gpt-6-luna"))
+    usage = UsageCollector(model=str(vm.get("llm_model") or "gpt-5.4-mini"))
     turns_log: list[dict[str, Any]] = []
     recent_audio: deque[bytes] = deque(maxlen=400)  # ~20s PCM buffer at 50ms frames for recover()
     session_ref: dict[str, Any] = {}
     played_matcher = PlayedTranscriptMatcher()
     played_output = _make_played_output(played_matcher)
     audio_filter = _make_noise_filter(vm)
-    first_clause_chars = int(vm.get("tts_first_clause_chars") or 18)
+    use_continuations = bool(vm.get("tts_use_continuations", True))
+    first_clause_chars = int(vm.get("tts_first_clause_chars") or (60 if use_continuations else 18))
+    subsequent_clause_chars = 160 if use_continuations else 75
 
     async def _close_after_reply(sip_drain_seconds: float = 1.2) -> None:
         if state.closing:
@@ -675,6 +729,8 @@ async def handle_job(ctx: Any) -> None:
             log.warning("Error during close_after_reply for %s", call_id)
 
     stt_engine = _build_stt(vm, company_name=str(ident.get("spoken_company_name") or ""), agent_name=agent_label)
+    using_smallest_stt = _is_smallest_stt(vm)
+    pulse_lang_active = _resolve_pulse_language(vm) if using_smallest_stt else ""
 
     async def _on_switch_language(new_code: str, new_name: str) -> str:
         stt_langs = stt_languages_for_active(
@@ -684,7 +740,14 @@ async def handle_job(ctx: Any) -> None:
             auto_detect=state.auto_detect_language_switch,
             allow_switch=state.allow_language_switch,
         )
-        if hasattr(stt_engine, "update_options"):
+        if using_smallest_stt:
+            # Multi-language Pulse modes (e.g. 'indic') stream dynamically with zero WS reconnect.
+            if pulse_lang_active.lower() not in _PULSE_MULTI_MODES and hasattr(stt_engine, "update_options"):
+                try:
+                    stt_engine.update_options(language=new_code)
+                except Exception:
+                    log.warning("Failed updating Pulse STT language to %s for %s", new_code, call_id)
+        elif hasattr(stt_engine, "update_options"):
             try:
                 stt_engine.update_options(language=stt_langs if len(stt_langs) > 1 else stt_langs[0])
             except Exception:
@@ -693,7 +756,7 @@ async def handle_job(ctx: Any) -> None:
         agent_obj = session_ref.get("agent")
         if agent_obj is not None:
             await agent_obj.update_instructions(new_prompt)
-        log.info("Language switched for %s -> %s (%s) [stt=%s]", call_id, new_name, new_code, stt_langs)
+        log.info("Language switched for %s -> %s (%s) [stt=%s]", call_id, new_name, new_code, pulse_lang_active or stt_langs)
         return new_prompt
 
     async def _on_mark_finished() -> None:
@@ -761,7 +824,7 @@ async def handle_job(ctx: Any) -> None:
                 entity_words=state.entity_words,
                 finished_fn=lambda: state.finished,
                 first_clause_chars=first_clause_chars,
-                subsequent_clause_chars=75,
+                subsequent_clause_chars=subsequent_clause_chars,
             )
             async for audio_frame in Agent.default.tts_node(self, clause_stream, model_settings):
                 yield audio_frame
@@ -781,8 +844,8 @@ async def handle_job(ctx: Any) -> None:
     proc_userdata = getattr(getattr(ctx, "proc", None), "userdata", None)
     vad = proc_userdata.get("vad") if isinstance(proc_userdata, dict) else None
     min_silence, _ = resolve_vad_timings(vm)
-    min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.25
-    threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.80
+    min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.18
+    threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.60
     if vad is not None and hasattr(vad, "update_options"):
         vad.update_options(
             min_silence_duration=min_silence,
@@ -792,10 +855,11 @@ async def handle_job(ctx: Any) -> None:
     else:
         vad = _build_vad(vm)
 
+    llm_engine = _build_llm(vm)
     session_kwargs: dict[str, Any] = {
         "vad": vad,
         "stt": stt_engine,
-        "llm": _build_llm(vm),
+        "llm": llm_engine,
         "tts": _build_tts(vm),
         "user_away_timeout": float(vm.get("user_away_timeout") or 10.0),
         "aec_warmup_duration": float(vm.get("aec_warmup_duration") or 0.5),
@@ -960,6 +1024,20 @@ async def handle_job(ctx: Any) -> None:
             room_options=room_io.RoomOptions(**room_opts_kwargs),
         )
 
+        async def _warmup_llm() -> None:
+            try:
+                from livekit.agents.llm import ChatContext
+
+                cctx = ChatContext()
+                cctx.add_message(role="user", content="ok")
+                async with llm_engine.chat(chat_ctx=cctx, tools=tools) as stream:
+                    async for _ in stream:
+                        break
+                log.info("LLM warmup ok for %s model=%s", call_id, vm.get("llm_model") or "gpt-5.4-mini")
+            except Exception as exc:
+                log.debug("LLM warmup skipped for %s: %s", call_id, exc)
+
+        warmup_task = asyncio.create_task(_warmup_llm())
         if opening:
             opening_frames = None
             if synth_task is not None:
@@ -969,10 +1047,11 @@ async def handle_job(ctx: Any) -> None:
                     synth_task.cancel()
                 except Exception:
                     opening_frames = None
-            say_kwargs: dict[str, Any] = {"allow_interruptions": bool(vm.get("allow_interrupt_opening", False))}
+            say_kwargs: dict[str, Any] = {"allow_interruptions": bool(vm.get("allow_interrupt_opening", True))}
             if opening_frames:
                 say_kwargs["audio"] = _iter_frames(opening_frames)
             await session.say(opening, **say_kwargs)
+        await asyncio.gather(warmup_task, return_exceptions=True)
 
         # Wait until session ends or caller hangs up.
         await closed_evt.wait()
@@ -988,10 +1067,11 @@ async def handle_job(ctx: Any) -> None:
             try:
                 pcm = b"".join(recent_audio)
                 if len(pcm) > 16000:
+                    backup_stt_model = "gpt-transcribe" if using_smallest_stt else str(vm.get("stt_model") or "gpt-transcribe")
                     recovered = await transcribe_backup_wav(
                         wav_bytes(pcm, sample_rate=16000),
                         language=state.language_code,
-                        model=str(vm.get("stt_model") or "gpt-transcribe"),
+                        model=backup_stt_model,
                     )
                     if recovered:
                         state.caller_turns.append(recovered)
