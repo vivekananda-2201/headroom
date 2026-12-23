@@ -927,3 +927,47 @@ def test_has_explicit_farewell_matches_only_true_closings() -> None:
     assert has_explicit_farewell("ధన్యవాదాలు అండి, మీ మీద పది వేల రూపాయల పెండింగ్ ఉంది. అది ఎప్పుడు చెల్లించగలరు?") is False
     assert has_explicit_farewell("Thank you, I will check that for you.") is False
     assert has_explicit_farewell("Thank you! How else can I help you?") is False
+
+
+def test_should_suppress_pickup_hello_guards() -> None:
+    from headroom.worker.session import should_suppress_pickup_hello
+
+    # Overlapping bare pickup greetings before/right after opening finishes are suppressed once.
+    assert should_suppress_pickup_hello(
+        "Hello?", has_opening=True, verified=False, already_suppressed=False,
+        agent_turns_count=0, opening_finished_ts=0.0, now_ts=1.4,
+    ) is True
+    assert should_suppress_pickup_hello(
+        "హలో అండి", has_opening=True, verified=False, already_suppressed=False,
+        agent_turns_count=1, opening_finished_ts=10.0, now_ts=10.5,
+    ) is True
+    assert should_suppress_pickup_hello(
+        "हेलो जी", has_opening=True, verified=False, already_suppressed=False,
+        agent_turns_count=1, opening_finished_ts=10.0, now_ts=11.0,
+    ) is True
+
+    # Real confirmations, second 'Hello?', late 'Hello?', or already-verified turns are NEVER suppressed.
+    assert should_suppress_pickup_hello(
+        "Hello, yes speaking", has_opening=True, verified=False, already_suppressed=False,
+        agent_turns_count=1, opening_finished_ts=10.0, now_ts=10.5,
+    ) is False
+    assert should_suppress_pickup_hello(
+        "Hello? చెప్పండి", has_opening=True, verified=False, already_suppressed=False,
+        agent_turns_count=1, opening_finished_ts=10.0, now_ts=10.5,
+    ) is False
+    assert should_suppress_pickup_hello(
+        "చెప్పండి", has_opening=True, verified=False, already_suppressed=False,
+        agent_turns_count=1, opening_finished_ts=10.0, now_ts=10.5,
+    ) is False
+    assert should_suppress_pickup_hello(
+        "Hello?", has_opening=True, verified=False, already_suppressed=True,
+        agent_turns_count=1, opening_finished_ts=10.0, now_ts=10.5,
+    ) is False
+    assert should_suppress_pickup_hello(
+        "Hello?", has_opening=True, verified=False, already_suppressed=False,
+        agent_turns_count=1, opening_finished_ts=10.0, now_ts=14.0,
+    ) is False
+    assert should_suppress_pickup_hello(
+        "Hello?", has_opening=True, verified=False, already_suppressed=False,
+        agent_turns_count=2, opening_finished_ts=10.0, now_ts=10.5,
+    ) is False

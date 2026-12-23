@@ -104,6 +104,40 @@ def maybe_auto_verify_short_yes(state: CallRuntimeState, text: str) -> bool:
     return matched
 
 
+_BARE_PICKUP_HELLO_WORDS: frozenset[str] = frozenset(
+    {
+        "hello", "helo", "hallo", "hullo", "hi", "hii", "hey",
+        "హలో", "హాయ్", "అండి", "అండీ", "సర్", "సార్",
+        "हेलो", "हैलो", "हलो", "जी", "हाय",
+        "ಹಲೋ", "ஹலோ", "ഹലോ",
+    }
+)
+_BARE_PICKUP_HELLO_CORE: frozenset[str] = frozenset(
+    {"hello", "helo", "hallo", "hullo", "hi", "hii", "hey", "హలో", "హాయ్", "हेलो", "हैलो", "हलो", "ಹಲೋ", "ஹலோ", "ഹലോ"}
+)
+
+
+def should_suppress_pickup_hello(
+    text: str,
+    *,
+    has_opening: bool,
+    verified: bool,
+    already_suppressed: bool,
+    agent_turns_count: int,
+    opening_finished_ts: float,
+    now_ts: float,
+) -> bool:
+    """Suppress ONE bare pickup 'Hello?' that overlaps the opening greeting so the agent never greets twice."""
+    if not has_opening or verified or already_suppressed or agent_turns_count > 1:
+        return False
+    if opening_finished_ts > 0.0 and (now_ts - opening_finished_ts) > 2.5:
+        return False
+    words = [w.strip(".,!?।—") for w in str(text or "").lower().split() if w.strip(".,!?।—")]
+    if not words or len(words) > 2:
+        return False
+    return bool(set(words) & _BARE_PICKUP_HELLO_CORE) and set(words) <= _BARE_PICKUP_HELLO_WORDS
+
+
 def normalize_routing_slot(raw: str | None) -> str:
     """Normalize SIP toUser / sip.trunkPhoneNumber whether carrier sends '770001' or '+770001'."""
     text = str(raw or "").strip()
@@ -819,6 +853,9 @@ async def handle_job(ctx: Any) -> None:
     async def _on_mark_finished() -> None:
         asyncio.create_task(_close_after_reply(1.2))
 
+    opening_finished_ts = [0.0]
+    bare_hello_suppressed = [False]
+
     class HeadroomVoiceAgent(Agent):
         def __init__(self, instructions: str, tools: list[Any]) -> None:
             super().__init__(instructions=instructions, tools=tools)
@@ -831,6 +868,20 @@ async def handle_job(ctx: Any) -> None:
             if callable(raw_txt):
                 raw_txt = raw_txt()
             text = clean_stt_text(str(raw_txt or ""))
+            if text and should_suppress_pickup_hello(
+                text,
+                has_opening=state.has_opening,
+                verified=state.verified,
+                already_suppressed=bare_hello_suppressed[0],
+                agent_turns_count=len(state.agent_turns),
+                opening_finished_ts=opening_finished_ts[0],
+                now_ts=time.monotonic(),
+            ):
+                bare_hello_suppressed[0] = True
+                log.info("Suppressing bare pickup greeting %r on %s", text, call_id)
+                from livekit.agents.llm import StopResponse
+
+                raise StopResponse()
             if text:
                 maybe_auto_verify_short_yes(state, text)
             if not (state.auto_detect_language_switch and state.allow_language_switch):
@@ -1121,6 +1172,7 @@ async def handle_job(ctx: Any) -> None:
             if opening_frames:
                 say_kwargs["audio"] = _iter_frames(opening_frames)
             await session.say(opening, **say_kwargs)
+            opening_finished_ts[0] = time.monotonic()
         await asyncio.gather(warmup_task, return_exceptions=True)
 
         # Wait until session ends or caller hangs up.
