@@ -52,8 +52,16 @@ DEFAULT_LOANWORDS: frozenset[str] = frozenset(
 )
 
 
+_REPEATED_STT_TOKEN_RE = re.compile(r"(?<!\S)(\S+)(?:\s+\1){3,}(?!\S)", re.IGNORECASE)
+
+
 def clean_stt_text(text: str) -> str:
-    return re.sub(r"\s+", " ", str(text or "")).strip()
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not cleaned:
+        return ""
+    # Collapse pathological 4+ identical consecutive token loops (e.g. "word word word word...")
+    # while leaving natural doubles/triples untouched.
+    return _REPEATED_STT_TOKEN_RE.sub(r"\1 \1", cleaned)
 
 
 def looks_like_question(text: str) -> bool:

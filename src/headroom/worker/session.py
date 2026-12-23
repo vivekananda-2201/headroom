@@ -1258,6 +1258,14 @@ async def handle_job(ctx: Any) -> None:
             say_kwargs: dict[str, Any] = {"allow_interruptions": bool(vm.get("allow_interrupt_opening", True))}
             if opening_frames:
                 say_kwargs["audio"] = _iter_frames(opening_frames)
+            if state.closing or closed_evt.is_set():
+                log.info("Skipping opening greeting for %s; session already closing", call_id)
+                warmup_task.cancel()
+                await asyncio.gather(warmup_task, return_exceptions=True)
+                if not state.finished:
+                    state.status = "completed"
+                    state.outcome = state.outcome or "NO-RESPONSE"
+                return
             await session.say(opening, **say_kwargs)
             opening_finished_ts[0] = time.monotonic()
         await asyncio.gather(warmup_task, return_exceptions=True)
