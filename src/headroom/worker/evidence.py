@@ -158,9 +158,20 @@ def strip_foreign_indic_words(text: str, active_lang_code: str) -> str:
     return " ".join(cleaned_tokens).strip()
 
 
+_DOTTED_INITIAL_GLUED_RE = re.compile(r"\b([A-Za-z])\.(?=[A-Za-z])")
+_DOTTED_INITIAL_PAIR_END_RE = re.compile(r"\b([A-Za-z])\s+([A-Za-z])\.(?=\s|$)")
+
+
+def normalize_dotted_initials(text: str) -> str:
+    """Replace glued initial dots (e.g. 'B.A.Automobiles', 'A.R. Spares') with spaces for natural TTS."""
+    out = _DOTTED_INITIAL_GLUED_RE.sub(r"\1 ", str(text or ""))
+    out = _DOTTED_INITIAL_PAIR_END_RE.sub(r"\1 \2", out)
+    return re.sub(r"\s{2,}", " ", out)
+
+
 def speakable(text: str) -> str:
-    """Strip markdown/control artifacts so TTS speaks clean prose."""
-    out = str(text or "")
+    """Strip markdown/control artifacts and normalize dotted initials so TTS speaks clean prose."""
+    out = normalize_dotted_initials(str(text or ""))
     out = re.sub(r"\*{1,3}|_{1,2}|`{1,3}", "", out)
     out = re.sub(r"#+\s*", "", out)
     out = re.sub(r"\s+", " ", out).strip()

@@ -1071,3 +1071,14 @@ def test_no_telugu_and_fast_devanagari_switch_to_hindi() -> None:
         assert detect_spoken_language(
             noise, current_code="te", supported_languages=["Telugu", "Hindi", "English"], allow_auto=True
         ) is None, noise
+
+
+def test_normalize_dotted_initials_for_tts() -> None:
+    from headroom.worker.evidence import normalize_dotted_initials, speakable
+
+    assert normalize_dotted_initials("B.A.Automobiles Proddatur") == "B A Automobiles Proddatur"
+    assert normalize_dotted_initials("A.R. Bike Spares") == "A R Bike Spares"
+    assert normalize_dotted_initials("a.k.automobiles") == "a k automobiles"
+    assert normalize_dotted_initials("Pending ₹12.50 today.") == "Pending ₹12.50 today."
+    assert normalize_dotted_initials("Grade A.") == "Grade A."
+    assert speakable("**B.A.Automobiles** Proddatur") == "B A Automobiles Proddatur"

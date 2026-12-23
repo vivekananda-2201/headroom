@@ -27,6 +27,7 @@ from headroom.worker.evidence import (
     has_explicit_farewell,
     is_passive_invitation,
     iter_tts_clauses,
+    normalize_dotted_initials,
 )
 from headroom.worker.language import (
     build_stt_keywords,
@@ -583,8 +584,9 @@ def _make_noise_filter(vm: dict[str, Any]) -> Any | None:
 async def _synthesize_opening(tts_engine: Any, text: str) -> list[Any] | None:
     """Pre-synthesize opening greeting during call setup so audio starts immediately."""
     try:
+        spoken_text = normalize_dotted_initials(text)
         frames: list[Any] = []
-        async with tts_engine.synthesize(text) as stream:
+        async with tts_engine.synthesize(spoken_text) as stream:
             async for ev in stream:
                 frames.append(ev.frame)
         return frames or None

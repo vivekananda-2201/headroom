@@ -378,7 +378,13 @@ class AiService:
                         "NEVER classify bare acknowledgments or filler sounds WITHOUT a payment/action verb "
                         "(e.g., standalone 'हाँ', 'हम्म', 'hmm', 'అవును', 'సరే', 'ok', 'okay', 'thank you', 'hello') "
                         "or passive agreement with an agent assumption as PROMISE-TO-PAY; "
-                        "use COMPLETED or CALL-LATER instead."
+                        "use COMPLETED or CALL-LATER instead. "
+                        "If the caller states they ALREADY paid part or all of the balance (e.g., '1 lakh ఇచ్చాము', "
+                        "'paid on 17th', 'already sent', 'मैंने दे दिया'), ALWAYS capture the claimed paid amount, date/method, "
+                        "and remaining balance in notes and summary; never treat a past payment report or a question "
+                        "(e.g., 'మొత్తం ఇవ్వాలా?', 'do I pay the full amount?') as PROMISE-TO-PAY. "
+                        "Use ALREADY-PAID if claiming the full balance was paid; if only part was paid with no clear "
+                        "new commitment for the remainder, use CALL-LATER or COMPLETED."
                     ),
                 },
                 {"role": "user", "content": prompt},
