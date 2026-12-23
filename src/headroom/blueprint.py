@@ -24,7 +24,7 @@ DEFAULT_VOICE_AND_MODEL: dict[str, Any] = {
     "auto_detect_language_switch": False,
     "allow_interrupt_opening": True,
     "noise_cancellation": "neural",
-    "neural_noise_strength": 0.65,
+    "neural_noise_strength": 0.40,
     "llm_model": "gpt-5.4-mini",
     "service_tier": "priority",
     "reasoning_effort": "none",

@@ -182,7 +182,7 @@ def test_golden_voice_defaults_schema_and_anti_monologue_prompt() -> None:
     assert vm["tts_use_continuations"] is True
     assert vm["vad_preset"] == "noisy_india"
     assert vm["noise_cancellation"] == "neural"
-    assert vm["neural_noise_strength"] == 0.65
+    assert vm["neural_noise_strength"] == 0.40
     assert vm["vad_threshold"] == 0.76
     assert vm["vad_deactivation_threshold"] == 0.56
     assert vm["vad_prefix_padding_s"] == 0.30

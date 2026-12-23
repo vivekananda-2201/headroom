@@ -231,7 +231,7 @@ async def iter_tts_clauses(
 
     def _filter(piece: str) -> str:
         active_code = str(active_lang_code_fn())
-        cleaned = strip_foreign_indic_words(speakable(piece), active_code)
+        cleaned = strip_foreign_indic_words(normalize_indic_digits(speakable(piece)), active_code)
         if not cleaned:
             return ""
         if is_off_language_english(

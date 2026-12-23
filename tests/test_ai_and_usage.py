@@ -106,6 +106,7 @@ async def test_studio_copilot_and_analyze_call_log_usage(tmp_path: Path) -> None
     assert ana_retry["outcome"] == "QUALIFIED"
     assert any("Tue 2026-12-29 (+1 week)" in p for p in seen_analyzer_prompts)
     assert any("promised_date to null" in s and "PROMISE-TO-PAY" in s for s in seen_analyzer_system)
+    assert any("NEVER classify bare acknowledgments" in s for s in seen_analyzer_system)
 
     summary = summarize_usage_rows(pstore.usage_summary(app_id="marketing", tenant_id="t1"))
     assert summary["totals"]["llm_input_tokens"] == 1700

@@ -529,7 +529,7 @@ def _make_noise_filter(vm: dict[str, Any]) -> Any | None:
             from livekit.plugins import hush
 
             raw_strength = vm.get("neural_noise_strength")
-            strength = max(0.0, min(1.0, float(raw_strength if raw_strength is not None else 0.65)))
+            strength = max(0.0, min(1.0, float(raw_strength if raw_strength is not None else 0.40)))
             return hush.noise_suppression(strength=strength, atten_lim_db=100.0)
         except Exception as exc:
             log.warning("Neural noise suppression (hush) unavailable (%s); falling back to WebRTC DSP", exc)

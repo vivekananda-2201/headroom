@@ -971,3 +971,26 @@ def test_should_suppress_pickup_hello_guards() -> None:
         "Hello?", has_opening=True, verified=False, already_suppressed=False,
         agent_turns_count=2, opening_finished_ts=10.0, now_ts=10.5,
     ) is False
+
+
+@pytest.mark.asyncio
+async def test_tts_clauses_normalize_indic_digits_and_kannada_hindi_trigger() -> None:
+    from headroom.worker.evidence import iter_tts_clauses
+    from headroom.worker.language import requested_language
+
+    async def _gen(items: list[str]):
+        for x in items:
+            yield x
+
+    out = [
+        c
+        async for c in iter_tts_clauses(
+            _gen(["మీ ౧౪,౨౭౦ రూపాయల పెండింగ్ ఉంది."]),
+            active_lang_code_fn=lambda: "te",
+            first_clause_chars=60,
+        )
+    ]
+    joined = " ".join(out)
+    assert "14,270" in joined
+    assert "౧" not in joined
+    assert requested_language("ಹಿಂದಿ ಹಿಂದಿ ಮೇ ಬಾತ್ ಕರೋನ") == "hi"
