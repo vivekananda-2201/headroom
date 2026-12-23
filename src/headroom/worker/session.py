@@ -376,21 +376,21 @@ def resolve_vad_options(vm: dict[str, Any]) -> dict[str, float]:
     preset = str(vm.get("vad_preset") or "").strip().lower()
     min_sil, _ = resolve_vad_timings(vm)
     if preset == "noisy_india":
-        min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.25
-        threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.76
+        min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.15
+        threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.60
         deact = (
             float(vm["vad_deactivation_threshold"])
             if vm.get("vad_deactivation_threshold") is not None
-            else max(threshold - 0.20, 0.35)
+            else max(threshold - 0.18, 0.35)
         )
         prefix = float(vm["vad_prefix_padding_s"]) if vm.get("vad_prefix_padding_s") is not None else 0.30
     else:
-        min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.25
-        threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.76
+        min_speech = float(vm["vad_min_speech"]) if vm.get("vad_min_speech") is not None else 0.15
+        threshold = float(vm["vad_threshold"]) if vm.get("vad_threshold") is not None else 0.60
         deact = (
             float(vm["vad_deactivation_threshold"])
             if vm.get("vad_deactivation_threshold") is not None
-            else max(threshold - 0.20, 0.35)
+            else max(threshold - 0.18, 0.35)
         )
         prefix = float(vm["vad_prefix_padding_s"]) if vm.get("vad_prefix_padding_s") is not None else 0.30
     deact = min(deact, max(0.05, threshold - 0.05))
@@ -529,7 +529,7 @@ def _make_noise_filter(vm: dict[str, Any]) -> Any | None:
             from livekit.plugins import hush
 
             raw_strength = vm.get("neural_noise_strength")
-            strength = max(0.0, min(1.0, float(raw_strength if raw_strength is not None else 0.40)))
+            strength = max(0.0, min(1.0, float(raw_strength if raw_strength is not None else 0.25)))
             return hush.noise_suppression(strength=strength, atten_lim_db=100.0)
         except Exception as exc:
             log.warning("Neural noise suppression (hush) unavailable (%s); falling back to WebRTC DSP", exc)
@@ -694,6 +694,60 @@ async def wait_for_sip_participant(
         await sleep(min(poll_interval, remaining))
 
 
+class AwayTimerController:
+    """Tracks and cancels the caller-away check task so returning callers are never hung up on."""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float,
+        is_terminal: Any,
+        prompt_away: Any,
+        close_away: Any,
+        sleep: Any = asyncio.sleep,
+    ) -> None:
+        self._timeout = max(3.0, float(timeout_seconds))
+        self._is_terminal = is_terminal
+        self._prompt_away = prompt_away
+        self._close_away = close_away
+        self._sleep = sleep
+        self._task: asyncio.Task[None] | None = None
+        self._gen = 0
+
+    def cancel(self) -> None:
+        self._gen += 1
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def schedule(self) -> asyncio.Task[None] | None:
+        if self._is_terminal():
+            return None
+        self.cancel()
+        my_gen = self._gen
+
+        async def _run() -> None:
+            try:
+                if my_gen != self._gen or self._is_terminal():
+                    return
+                await self._prompt_away()
+                if my_gen != self._gen or self._is_terminal():
+                    return
+                await self._sleep(self._timeout)
+                if my_gen != self._gen or self._is_terminal():
+                    return
+                await self._close_away()
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._gen == my_gen:
+                    self._task = None
+
+        self._task = asyncio.create_task(_run())
+        return self._task
+
+
 async def handle_job(ctx: Any) -> None:
     """LiveKit worker entrypoint for all unified Blueprint v2 calls."""
     from livekit.agents import Agent, AgentSession
@@ -800,10 +854,15 @@ async def handle_job(ctx: Any) -> None:
     first_clause_chars = int(vm.get("tts_first_clause_chars") or (60 if use_continuations else 18))
     subsequent_clause_chars = 160 if use_continuations else 75
 
+    away_ctrl_ref: dict[str, AwayTimerController] = {}
+
     async def _close_after_reply(sip_drain_seconds: float = 1.2) -> None:
         if state.closing:
             return
         state.closing = True
+        ctrl = away_ctrl_ref.get("ctrl")
+        if ctrl is not None:
+            ctrl.cancel()
         try:
             sess = session_ref.get("session")
             await wait_and_close_session(
@@ -824,6 +883,7 @@ async def handle_job(ctx: Any) -> None:
     pulse_lang_active = _resolve_pulse_language(vm) if using_smallest_stt else ""
 
     async def _on_switch_language(new_code: str, new_name: str) -> str:
+        nonlocal pulse_lang_active
         stt_langs = stt_languages_for_active(
             new_code,
             default_language=default_lang,
@@ -832,10 +892,12 @@ async def handle_job(ctx: Any) -> None:
             allow_switch=state.allow_language_switch,
         )
         if using_smallest_stt:
-            # Multi-language Pulse modes (e.g. 'indic') stream dynamically with zero WS reconnect.
-            if pulse_lang_active.lower() not in _PULSE_MULTI_MODES and hasattr(stt_engine, "update_options"):
+            # Lock onto the confirmed target language (including from 'indic' -> 'hi') so follow-up
+            # turns use the sharper, faster single-language Pulse model.
+            if pulse_lang_active.lower() != new_code.lower() and hasattr(stt_engine, "update_options"):
                 try:
                     stt_engine.update_options(language=new_code)
+                    pulse_lang_active = new_code
                 except Exception:
                     log.warning("Failed updating Pulse STT language to %s for %s", new_code, call_id)
         elif hasattr(stt_engine, "update_options"):
@@ -861,9 +923,17 @@ async def handle_job(ctx: Any) -> None:
             super().__init__(instructions=instructions, tools=tools)
 
         async def on_user_turn_completed(self, turn_ctx: Any, new_message: Any) -> None:
-            # Reset spoken tracker for the new turn, and perform same-turn language switching
-            # and short-yes auto-verification synchronously before LLM generation starts.
+            # Block stray LLM replies once end_call has been accepted or session is closing.
+            if state.finished or state.closing:
+                from livekit.agents.llm import StopResponse
+
+                raise StopResponse()
+            # Reset spoken tracker for the new turn, cancel any pending away check, and perform
+            # same-turn language switching and short-yes auto-verification synchronously.
             state.last_turn_spoke = False
+            ctrl = away_ctrl_ref.get("ctrl")
+            if ctrl is not None:
+                ctrl.cancel()
             raw_txt = getattr(new_message, "text_content", "") or ""
             if callable(raw_txt):
                 raw_txt = raw_txt()
@@ -965,12 +1035,13 @@ async def handle_job(ctx: Any) -> None:
         vad = _build_vad(vm)
 
     llm_engine = _build_llm(vm)
+    away_timeout_s = float(vm.get("user_away_timeout") or 14.0)
     session_kwargs: dict[str, Any] = {
         "vad": vad,
         "stt": stt_engine,
         "llm": llm_engine,
         "tts": _build_tts(vm),
-        "user_away_timeout": float(vm.get("user_away_timeout") or 10.0),
+        "user_away_timeout": away_timeout_s,
         "aec_warmup_duration": float(vm.get("aec_warmup_duration") or 0.5),
         "turn_handling": build_turn_handling(vm),
     }
@@ -1007,6 +1078,9 @@ async def handle_job(ctx: Any) -> None:
             return
         now_w = time.time()
         if role == "user":
+            ctrl = away_ctrl_ref.get("ctrl")
+            if ctrl is not None:
+                ctrl.cancel()
             state.caller_turns.append(text)
             maybe_auto_verify_short_yes(state, text)
             turns_log.append(
@@ -1088,29 +1162,40 @@ async def handle_job(ctx: Any) -> None:
         ) and hasattr(ev, "cancel_tool_reply"):
             ev.cancel_tool_reply()
 
+    async def _prompt_away() -> None:
+        await session.generate_reply(
+            instructions=f"Briefly check if the caller is still on the line in {state.language_name}."
+        )
+
+    async def _close_away() -> None:
+        if state.closing or state.finished:
+            return
+        state.outcome = state.outcome or "CALLER_AWAY"
+        state.finished = True
+        await session.generate_reply(instructions=FINAL_GOODBYE_DIRECTIVE)
+        await _close_after_reply(1.8)
+
+    away_ctrl = AwayTimerController(
+        timeout_seconds=away_timeout_s,
+        is_terminal=lambda: state.closing or state.finished,
+        prompt_away=_prompt_away,
+        close_away=_close_away,
+    )
+    away_ctrl_ref["ctrl"] = away_ctrl
+
     @session.on("user_state_changed")
     def _on_user_state(ev: Any) -> None:
-        if getattr(ev, "new_state", "") == "away" and not state.closing:
-            async def _check_away() -> None:
-                if state.closing:
-                    return
-                await session.generate_reply(
-                    instructions=f"Briefly check if the caller is still on the line in {state.language_name}."
-                )
-                await asyncio.sleep(float(vm.get("user_away_timeout") or 10.0))
-                if not state.closing and not state.finished:
-                    state.outcome = state.outcome or "CALLER_AWAY"
-                    state.finished = True
-                    await session.generate_reply(instructions=FINAL_GOODBYE_DIRECTIVE)
-                    await _close_after_reply(1.8)
-
-            asyncio.create_task(_check_away())
+        if getattr(ev, "new_state", "") == "away":
+            away_ctrl.schedule()
+        else:
+            away_ctrl.cancel()
 
     await control.mark_answered(call_id, room_name=ctx.room.name)
     closed_evt = asyncio.Event()
 
     @session.on("close")
     def _on_close(ev: Any) -> None:
+        away_ctrl.cancel()
         log.info(
             "Session closed for %s reason=%s error=%s",
             call_id,

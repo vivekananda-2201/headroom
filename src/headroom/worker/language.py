@@ -72,6 +72,15 @@ _SCRIPT_PATTERNS: dict[str, re.Pattern[str]] = {
     "ml": re.compile(r"[\u0D00-\u0D7F]"),
 }
 _HOLD_PROMPT_RE = re.compile(r"(?:stay|hold)\s+on\s+the\s+line|please\s+hold", re.I)
+# When the caller says they do not understand Telugu (in English, Devanagari, or phonetic Telugu script),
+# route to Hindi immediately if Hindi is a supported language for the call.
+_NO_TELUGU_TO_HI_RE = re.compile(
+    r"(?:telugu\s+(?:nahi|nahin|nahee|niyati|nayi|nathi)|(?:don'?t|do\s+not)\s+(?:know|understand|speak)\s+telugu|"
+    r"no\s+telugu|తెలుగు\s*(?:రాదు|నహి|నహీ|నియాతి|నీయాతి|రాట్లేదు|తెలియదు)|"
+    r"तेलुगु\s*(?:नहीं|नही|नाही)|तेलुगू\s*(?:नहीं|नही|नाही)|तेल\s*को\s*नहीं)",
+    re.IGNORECASE,
+)
+_FAST_HI_SCRIPT_CHARS = 6
 
 _EN_LOANWORDS: frozenset[str] = frozenset(
     {
@@ -227,11 +236,27 @@ def detect_spoken_language(
     if not allow_auto:
         return None
 
-    # Regional script detection: immediate from English; 2 consecutive turns between regional
-    # languages so one mis-transcribed utterance or overlap never flips Telugu -> Hindi.
+    if cur == "te" and (not allowed_codes or "hi" in allowed_codes) and _NO_TELUGU_TO_HI_RE.search(raw):
+        return "hi"
+
+    # Regional script detection:
+    # - Immediate from English.
+    # - Immediate te -> hi on a clear Hindi sentence (>= 6 Devanagari chars) BEFORE the caller has
+    #   spoken Telugu (Turn-1 Hindi callers), ignoring short 'हाँ'/'हम्म' noise.
+    # - Mid-call (after prior Telugu speech or other regional pairs), require 2 consecutive turns
+    #   so one mis-transcribed utterance never flips an active Telugu caller to Hindi.
     best_code = _dominant_indic_script(raw, cur, allowed_codes)
     if best_code:
         if cur != "en":
+            prior_turns = [str(t or "").strip() for t in (recent_caller_turns or [])[:-1] if str(t or "").strip()]
+            has_prior_current_script = any(_SCRIPT_PATTERNS[cur].search(t) for t in prior_turns) if cur in _SCRIPT_PATTERNS else False
+            if (
+                cur == "te"
+                and best_code == "hi"
+                and not has_prior_current_script
+                and len(_SCRIPT_PATTERNS["hi"].findall(raw)) >= _FAST_HI_SCRIPT_CHARS
+            ):
+                return "hi"
             tail = [str(t or "").strip() for t in (recent_caller_turns or [raw])[-2:] if str(t or "").strip()]
             if len(tail) < 2 or not all(_dominant_indic_script(t, cur, allowed_codes) == best_code for t in tail):
                 return None

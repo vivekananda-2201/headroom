@@ -24,7 +24,7 @@ DEFAULT_VOICE_AND_MODEL: dict[str, Any] = {
     "auto_detect_language_switch": False,
     "allow_interrupt_opening": True,
     "noise_cancellation": "neural",
-    "neural_noise_strength": 0.40,
+    "neural_noise_strength": 0.25,
     "llm_model": "gpt-5.4-mini",
     "service_tier": "priority",
     "reasoning_effort": "none",
@@ -48,9 +48,9 @@ DEFAULT_VOICE_AND_MODEL: dict[str, Any] = {
     "auto_gain_control": False,
     "vad_preset": "noisy_india",
     "vad_min_silence": 0.30,
-    "vad_min_speech": 0.25,
-    "vad_threshold": 0.76,
-    "vad_deactivation_threshold": 0.56,
+    "vad_min_speech": 0.15,
+    "vad_threshold": 0.60,
+    "vad_deactivation_threshold": 0.42,
     "vad_prefix_padding_s": 0.30,
     "endpointing_min_delay": 0.05,
     "endpointing_max_delay": 0.70,
@@ -58,7 +58,7 @@ DEFAULT_VOICE_AND_MODEL: dict[str, Any] = {
     "interrupt_min_words": 2,
     "resume_false_interruption": True,
     "false_interruption_timeout": 1.0,
-    "user_away_timeout": 10.0,
+    "user_away_timeout": 14.0,
     "preemptive_generation": True,
     "preemptive_tts": True,
     "parallel_tool_calls": True,
@@ -594,7 +594,9 @@ def compile_system_prompt(
         "or English self-talk. Speak naturally in 1 to 3 short sentences. Ask strictly one question at a time. "
         "Never fabricate details, figures, dates, or registrations not present in your instructions, tools, or Call Data, "
         "and never mention or apologize for missing fields. Never claim an enquiry, order, "
-        "complaint, callback, or payment promise has been recorded until its corresponding tool confirms success."
+        "complaint, callback, or payment promise has been recorded until its corresponding tool confirms success. "
+        "Once the opening greeting has been delivered, NEVER repeat the opening greeting or re-introduce yourself from scratch "
+        "— even if interrupted or asked to repeat; continue directly with one short question."
     )
     parts.append(format_calendar_anchor(now_utc=now))
 

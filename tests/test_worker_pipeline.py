@@ -676,9 +676,9 @@ def test_stt_active_scoping_regional_switch_guard_and_barge_in_presets() -> None
     vad_opts = resolve_vad_options({"vad_preset": "noisy_india"})
     assert vad_opts == {
         "min_silence_duration": 0.30,
-        "min_speech_duration": 0.25,
-        "activation_threshold": 0.76,
-        "deactivation_threshold": 0.56,
+        "min_speech_duration": 0.15,
+        "activation_threshold": 0.60,
+        "deactivation_threshold": 0.42,
         "prefix_padding_duration": 0.30,
     }
 
@@ -994,3 +994,80 @@ async def test_tts_clauses_normalize_indic_digits_and_kannada_hindi_trigger() ->
     assert "14,270" in joined
     assert "౧" not in joined
     assert requested_language("ಹಿಂದಿ ಹಿಂದಿ ಮೇ ಬಾತ್ ಕರೋನ") == "hi"
+
+
+@pytest.mark.asyncio
+async def test_away_timer_cancels_when_caller_returns_and_skips_terminal() -> None:
+    import asyncio
+    from headroom.worker.session import AwayTimerController
+
+    events: list[str] = []
+    terminal = [False]
+
+    async def _prompt() -> None:
+        events.append("prompt")
+
+    async def _close() -> None:
+        events.append("close")
+
+    ctrl = AwayTimerController(
+        timeout_seconds=3.0,
+        is_terminal=lambda: terminal[0],
+        prompt_away=_prompt,
+        close_away=_close,
+        sleep=lambda _s: asyncio.sleep(0.05),
+    )
+    ctrl.schedule()
+    await asyncio.sleep(0.01)
+    ctrl.cancel()
+    await asyncio.sleep(0.08)
+    assert events == ["prompt"]
+
+    # If uncancelled and non-terminal, it completes and calls close once.
+    ctrl.schedule()
+    await asyncio.sleep(0.09)
+    assert events == ["prompt", "prompt", "close"]
+
+    # Terminal calls never schedule away prompts.
+    terminal[0] = True
+    assert ctrl.schedule() is None
+
+
+def test_no_telugu_and_fast_devanagari_switch_to_hindi() -> None:
+    from headroom.worker.language import detect_spoken_language
+
+    # Explicit "no Telugu" phrases switch immediately when Hindi is supported.
+    for phrase in (
+        "Madam, Telugu nahi aati madam.",
+        "తెలుగు నియాతి మేడం",
+        "తెలుగు రాదు",
+        "madam तेल को नहीं आती madam.",
+        "तेलुगु नहीं आती",
+    ):
+        assert detect_spoken_language(
+            phrase, current_code="te", supported_languages=["Telugu", "Hindi", "English"], allow_auto=True
+        ) == "hi", phrase
+
+    # Does NOT switch if Hindi is not supported.
+    assert detect_spoken_language(
+        "Madam, Telugu nahi aati madam.", current_code="te", supported_languages=["Telugu", "English"], allow_auto=True
+    ) is None
+
+    # Full Hindi sentence (>= 6 Devanagari chars) switches on Turn 1 (no prior Telugu speech).
+    assert detect_spoken_language(
+        "मैं कल पेमेंट करता हूँ", current_code="te", supported_languages=["Telugu", "Hindi", "English"], allow_auto=True
+    ) == "hi"
+    # Mid-call after prior Telugu speech, a single Devanagari turn stays guarded (needs 2 consecutive turns).
+    assert detect_spoken_language(
+        "मैं कल पेमेंट करता हूँ",
+        current_code="te",
+        supported_languages=["Telugu", "Hindi", "English"],
+        recent_caller_turns=["అవును చెప్పండి", "मैं कल पेमेंट करता हूँ"],
+        allow_auto=True,
+    ) is None
+
+    # Short stray Pulse noise ('हाँ।', 'हम्म', 'आज') must NOT flip Telugu -> Hindi.
+    for noise in ("हाँ।", "हम्म", "आज", "जी"):
+        assert detect_spoken_language(
+            noise, current_code="te", supported_languages=["Telugu", "Hindi", "English"], allow_auto=True
+        ) is None, noise

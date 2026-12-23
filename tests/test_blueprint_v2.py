@@ -182,11 +182,11 @@ def test_golden_voice_defaults_schema_and_anti_monologue_prompt() -> None:
     assert vm["tts_use_continuations"] is True
     assert vm["vad_preset"] == "noisy_india"
     assert vm["noise_cancellation"] == "neural"
-    assert vm["neural_noise_strength"] == 0.40
-    assert vm["vad_threshold"] == 0.76
-    assert vm["vad_deactivation_threshold"] == 0.56
+    assert vm["neural_noise_strength"] == 0.25
+    assert vm["vad_threshold"] == 0.60
+    assert vm["vad_deactivation_threshold"] == 0.42
     assert vm["vad_prefix_padding_s"] == 0.30
-    assert vm["vad_min_speech"] == 0.25
+    assert vm["vad_min_speech"] == 0.15
     assert vm["vad_min_silence"] == 0.30
     assert vm["endpointing_min_delay"] == 0.05
     assert vm["endpointing_max_delay"] == 0.70
@@ -194,11 +194,13 @@ def test_golden_voice_defaults_schema_and_anti_monologue_prompt() -> None:
     assert vm["interrupt_min_words"] == 2
     assert vm["resume_false_interruption"] is True
     assert vm["false_interruption_timeout"] == 1.0
+    assert vm["user_away_timeout"] == 14.0
     assert vm["allow_interrupt_opening"] is True
 
     prompt = compile_system_prompt(bp, {"customer_name": "Ravi"}, active_language="Telugu")
     assert "Output ONLY the exact words to speak aloud" in prompt
     assert "Gujarati/Marathi/Kannada" in prompt
+    assert "NEVER repeat the opening greeting" in prompt
 
 
 def test_normalize_and_validate_stt_provider_model_pairing() -> None:
